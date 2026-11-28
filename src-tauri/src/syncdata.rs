@@ -26,6 +26,29 @@ pub struct SyncFile {
     /// Deleted annotations, by uid, with when they were deleted.
     #[cfg_attr(not(nodeps), serde(default))]
     pub tombstones: BTreeMap<String, i64>,
+    /// Podcasts, by feed address: followed or not, and her place in each
+    /// episode (by the episode's guid).
+    #[cfg_attr(not(nodeps), serde(default))]
+    pub podcasts: BTreeMap<String, PodSync>,
+}
+
+#[cfg_attr(not(nodeps), derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PodSync {
+    #[cfg_attr(not(nodeps), serde(default))]
+    pub title: String,
+    /// true = following (since `at`), false = unfollowed (at `at`).
+    #[cfg_attr(not(nodeps), serde(default))]
+    pub follow: Option<Stamped<bool>>,
+    #[cfg_attr(not(nodeps), serde(default))]
+    pub episodes: BTreeMap<String, Stamped<EpState>>,
+}
+
+#[cfg_attr(not(nodeps), derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EpState {
+    pub position: f64,
+    pub played: bool,
 }
 
 #[cfg_attr(not(nodeps), derive(serde::Serialize, serde::Deserialize))]
@@ -149,7 +172,32 @@ pub fn merge(a: &SyncFile, b: &SyncFile) -> SyncFile {
         );
     }
 
-    SyncFile { version: VERSION, books, tombstones }
+    let mut podcasts = BTreeMap::new();
+    let urls: std::collections::BTreeSet<&String> = a.podcasts.keys().chain(b.podcasts.keys()).collect();
+    for url in urls {
+        let empty = PodSync::default();
+        let x = a.podcasts.get(url).unwrap_or(&empty);
+        let y = b.podcasts.get(url).unwrap_or(&empty);
+        let mut episodes = x.episodes.clone();
+        for (guid, st) in &y.episodes {
+            match episodes.get(guid) {
+                Some(mine) if mine.at >= st.at => {}
+                _ => {
+                    episodes.insert(guid.clone(), st.clone());
+                }
+            }
+        }
+        podcasts.insert(
+            url.clone(),
+            PodSync {
+                title: if x.title.is_empty() { y.title.clone() } else { x.title.clone() },
+                follow: newer(&x.follow, &y.follow),
+                episodes,
+            },
+        );
+    }
+
+    SyncFile { version: VERSION, books, tombstones, podcasts }
 }
 
 /// A fingerprint of a file's contents for matching books across devices:
@@ -285,6 +333,27 @@ mod tests {
         let u2 = new_uid(123_456_789, 2, "dev");
         assert_ne!(u1, u2);
         assert_ne!(new_uid(1, 1, "a"), new_uid(1, 1, "b"));
+    }
+
+    #[test]
+    fn podcasts_merge() {
+        let st = |pos: f64, played, at| Stamped { value: EpState { position: pos, played }, at };
+        let mut fa = SyncFile::default();
+        let mut fb = SyncFile::default();
+        let mut pa = PodSync { title: "Show".into(), follow: Some(Stamped { value: true, at: 10 }), ..Default::default() };
+        pa.episodes.insert("e1".into(), st(100.0, false, 50));
+        pa.episodes.insert("e2".into(), st(0.0, true, 60));
+        let mut pb = PodSync { follow: Some(Stamped { value: false, at: 20 }), ..Default::default() };
+        pb.episodes.insert("e1".into(), st(900.0, false, 70));
+        fa.podcasts.insert("https://f".into(), pa);
+        fb.podcasts.insert("https://f".into(), pb);
+        for m in [merge(&fa, &fb), merge(&fb, &fa)] {
+            let p = &m.podcasts["https://f"];
+            assert_eq!(p.title, "Show");
+            assert!(!p.follow.as_ref().unwrap().value); // unfollowed later
+            assert_eq!(p.episodes["e1"].value.position, 900.0);
+            assert!(p.episodes["e2"].value.played);
+        }
     }
 
     #[test]

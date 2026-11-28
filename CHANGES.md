@@ -10,6 +10,7 @@ Each release's section here is shown at the top of its page on GitHub.
 - **New episodes** across all your shows, newest first (ones you've started come first), and each show's full episode list with notes, dates, lengths and how much is left.
 - **Stream or download**: play straight away, or download for offline listening (into Podcasts/<show> beside your books). Per show: download new episodes by themselves, and delete downloads once played.
 - Plays in the **podfic player**: keeps going with the screen off, lock-screen controls, back 15 / forward 30, speed, sleep timer, and your place kept in every episode. An episode counts as played in its last half minute.
+- **Synced** through Google Drive like your books: the shows you follow (and unfollow) and your place in every episode carry between your phone and computer.
 - New episodes are looked for when you open Podcasts and a little after FicShelf starts (at most every couple of hours), or with ↻ Check.
 
 ## 2.2.0

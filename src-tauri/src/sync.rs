@@ -177,6 +177,24 @@ pub async fn run(
         for (uid, at) in db::tombstones(&c)? {
             file.tombstones.insert(uid, at);
         }
+        // Podcasts: what she follows, and her place in episodes.
+        let (shows, gone) = db::podcast_sync_rows(&c)?;
+        let url_of: BTreeMap<i64, String> = shows.iter().map(|(id, url, _, _)| (*id, url.clone())).collect();
+        for (_, url, title, since) in &shows {
+            file.podcasts.insert(
+                url.clone(),
+                sd::PodSync { title: title.clone(), follow: Some(sd::Stamped { value: true, at: *since }), ..Default::default() },
+            );
+        }
+        for (url, at) in gone {
+            file.podcasts.entry(url).or_default().follow = Some(sd::Stamped { value: false, at });
+        }
+        for (pid, guid, position, played, at) in db::episode_states(&c)? {
+            let Some(url) = url_of.get(&pid) else { continue };
+            if let Some(p) = file.podcasts.get_mut(url) {
+                p.episodes.insert(guid, sd::Stamped { value: sd::EpState { position, played }, at });
+            }
+        }
         (file, rows)
     };
 
@@ -230,6 +248,55 @@ pub async fn run(
         summary.annotations = after.saturating_sub(before);
         summary.removed = before.saturating_sub(after);
         db::set_setting(&c, "last_sync_at", &db::now().to_string())?;
+    }
+
+    // Podcasts: follow and unfollow as on her other devices, then bring
+    // her place in episodes up to date.
+    let to_follow: Vec<String> = {
+        let c = lock()?;
+        let (shows, gone) = db::podcast_sync_rows(&c)?;
+        let mut add = Vec::new();
+        for (url, p) in &merged.podcasts {
+            let Some(f) = &p.follow else { continue };
+            let here = shows.iter().find(|(_, u, _, _)| u == url);
+            match (f.value, here) {
+                (true, None) => {
+                    let gone_at = gone.iter().find(|(u, _)| u == url).map(|(_, at)| *at).unwrap_or(0);
+                    if f.at > gone_at {
+                        add.push(url.clone());
+                    }
+                }
+                (false, Some((id, _, _, since))) if f.at > *since => {
+                    for file in db::delete_podcast(&c, *id)? {
+                        std::fs::remove_file(file).ok();
+                    }
+                }
+                _ => {}
+            }
+        }
+        add
+    };
+    for url in to_follow {
+        // One feed at a time; a feed that can't be read now is tried at the
+        // next sync.
+        if let Ok(mut show) = crate::podcast::fetch(&url).await {
+            show.episodes.sort_by(|a, b| b.published.cmp(&a.published));
+            let c = lock()?;
+            let id = db::save_podcast(&c, &url, &show)?;
+            db::save_episodes(&c, id, &show.episodes, true)?;
+        }
+    }
+    {
+        let c = lock()?;
+        let (shows, _) = db::podcast_sync_rows(&c)?;
+        for (id, url, _, _) in shows {
+            let Some(p) = merged.podcasts.get(&url) else { continue };
+            for (guid, st) in &p.episodes {
+                if db::apply_episode_state(&c, id, guid, st.value.position, st.value.played, st.at)? {
+                    summary.positions += 1;
+                }
+            }
+        }
     }
 
     let json = serde_json::to_vec(&merged).context("writing the sync file")?;

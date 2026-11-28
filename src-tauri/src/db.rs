@@ -190,7 +190,14 @@ fn add_columns(conn: &Connection) -> Result<()> {
             played      INTEGER NOT NULL DEFAULT 0,
             file        TEXT,
             added_at    INTEGER NOT NULL,
+            -- When her place or played mark last changed (for sync).
+            state_at    INTEGER,
             UNIQUE (podcast_id, guid)
+        );
+        -- Shows she unfollowed, so the unfollow reaches her other devices.
+        CREATE TABLE IF NOT EXISTS podcasts_gone (
+            feed_url TEXT PRIMARY KEY,
+            at       INTEGER NOT NULL
         );
         CREATE INDEX IF NOT EXISTS episodes_by_show ON episodes (podcast_id, published);
         CREATE TABLE IF NOT EXISTS opds_servers (
@@ -425,6 +432,7 @@ pub fn save_podcast(conn: &Connection, feed_url: &str, show: &crate::podcast::Sh
            checked_at = excluded.checked_at",
         params![feed_url, show.title, show.author, show.image, show.description, now()],
     )?;
+    clear_podcast_gone(conn, feed_url)?;
     Ok(conn.query_row("SELECT id FROM podcasts WHERE feed_url = ?1", params![feed_url], |r| r.get(0))?)
 }
 
@@ -505,10 +513,13 @@ pub fn episode(conn: &Connection, id: i64) -> Result<Option<EpisodeRow>> {
 pub fn set_episode_position(conn: &Connection, id: i64, position: f64, played: Option<bool>) -> Result<()> {
     match played {
         Some(p) => conn.execute(
-            "UPDATE episodes SET position = ?2, played = ?3 WHERE id = ?1",
-            params![id, position, i64::from(p)],
+            "UPDATE episodes SET position = ?2, played = ?3, state_at = ?4 WHERE id = ?1",
+            params![id, position, i64::from(p), now()],
         )?,
-        None => conn.execute("UPDATE episodes SET position = ?2 WHERE id = ?1", params![id, position])?,
+        None => conn.execute(
+            "UPDATE episodes SET position = ?2, state_at = ?3 WHERE id = ?1",
+            params![id, position, now()],
+        )?,
     };
     Ok(())
 }
@@ -526,8 +537,44 @@ pub fn set_podcast_options(conn: &Connection, id: i64, auto_download: bool, dele
     Ok(())
 }
 
+/// For sync: shows followed (id, feed, title, since) and unfollowed (feed, at).
+pub fn podcast_sync_rows(conn: &Connection) -> Result<(Vec<(i64, String, String, i64)>, Vec<(String, i64)>)> {
+    let mut st = conn.prepare("SELECT id, feed_url, title, added_at FROM podcasts")?;
+    let on = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<rusqlite::Result<_>>()?;
+    let mut st = conn.prepare("SELECT feed_url, at FROM podcasts_gone")?;
+    let gone = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+    Ok((on, gone))
+}
+
+/// For sync: (podcast id, guid, position, played, when) of episodes she has
+/// listened to or marked.
+pub fn episode_states(conn: &Connection) -> Result<Vec<(i64, String, f64, bool, i64)>> {
+    let mut st = conn.prepare("SELECT podcast_id, guid, position, played, state_at FROM episodes WHERE state_at IS NOT NULL")?;
+    let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? != 0, r.get(4)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Her place in an episode from another device, if newer than this one's.
+pub fn apply_episode_state(conn: &Connection, podcast_id: i64, guid: &str, position: f64, played: bool, at: i64) -> Result<bool> {
+    Ok(conn.execute(
+        "UPDATE episodes SET position = ?3, played = ?4, state_at = ?5
+         WHERE podcast_id = ?1 AND guid = ?2 AND (state_at IS NULL OR state_at < ?5)",
+        params![podcast_id, guid, position, i64::from(played), at],
+    )? > 0)
+}
+
+/// A show followed again is no longer "unfollowed".
+pub fn clear_podcast_gone(conn: &Connection, feed_url: &str) -> Result<()> {
+    conn.execute("DELETE FROM podcasts_gone WHERE feed_url = ?1", params![feed_url])?;
+    Ok(())
+}
+
 /// Stop following a show; returns its downloaded files.
 pub fn delete_podcast(conn: &Connection, id: i64) -> Result<Vec<String>> {
+    conn.execute(
+        "INSERT OR REPLACE INTO podcasts_gone(feed_url, at) SELECT feed_url, ?2 FROM podcasts WHERE id = ?1",
+        params![id, now()],
+    )?;
     let mut st = conn.prepare("SELECT file FROM episodes WHERE podcast_id = ?1 AND file IS NOT NULL")?;
     let files: Vec<String> = st.query_map(params![id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
     conn.execute("DELETE FROM episodes WHERE podcast_id = ?1", params![id])?;

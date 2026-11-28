@@ -7300,6 +7300,7 @@ async function runSync(quiet = true) {
     syncUi.lastError = "";
     const changed = s.positions + s.details + s.annotations + s.removed;
     if (changed && !state.reader) await refreshLibrary();
+    podRefreshLists();
     if (!quiet) {
       toast(
         changed
@@ -8070,6 +8071,7 @@ function episodeRow(ep, withShow) {
   mark.textContent = ep.played ? "Mark unplayed" : "Mark played";
   mark.addEventListener("click", async () => {
     await call("episode_position", { id: ep.id, position: 0, played: !ep.played });
+    syncSoon();
     podRefreshLists();
   });
   row2.append(play, dl, mark);
@@ -8128,6 +8130,7 @@ $("#pod-unfollow").addEventListener("click", async () => {
   const sh = pod.show;
   if (!sh || !(await confirmAsk(`Unfollow “${sh.title}”? Its downloaded episodes are deleted too.`))) return;
   await call("podcast_unsubscribe", { id: sh.id });
+  syncSoon();
   pod.show = null;
   openPodcasts();
 });
@@ -8192,6 +8195,7 @@ $("#pod-search").addEventListener("submit", async (e) => {
     $("#pod-status").textContent = "Reading the feed…";
     try {
       const id = await invoke("podcast_subscribe", { feedUrl: q });
+      syncSoon();
       $("#pod-query").value = "";
       $("#pod-status").textContent = "";
       const shows = await invoke("podcast_list");
@@ -8231,6 +8235,7 @@ $("#pod-search").addEventListener("submit", async (e) => {
       btn.textContent = "Following…";
       try {
         await invoke("podcast_subscribe", { feedUrl: f.feed_url });
+        syncSoon();
         btn.textContent = "Following";
         toast(`Following ${f.title}.`);
         renderPodList();
