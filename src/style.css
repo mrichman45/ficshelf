@@ -508,11 +508,19 @@ body.reading #nav { display: none; }
 
 /* -------------------------------------------------------------- series */
 
-.series-head { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
+/* The back button, then the series name on a line of its own (long manga
+   names would otherwise be squeezed into a column one word wide), then the
+   series' buttons in a row that wraps. */
+.series-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; margin-bottom: 12px; }
 /* display: flex above would otherwise override the hidden attribute, leaving
    the last-opened series' header on top of the list of all series. */
 .series-head[hidden] { display: none; }
-.series-head h2 { margin: 0; font-size: 18px; font-family: var(--serif); flex: 1; min-width: 0; }
+.series-head h2 {
+  margin: 2px 0; font-size: 18px; line-height: 1.3; font-family: var(--serif);
+  flex: 1 1 100%; order: 1; min-width: 0; overflow-wrap: anywhere;
+}
+.series-head > button { order: 2; }
+.series-head > #btn-series-back { order: 0; }
 .card .count {
   position: absolute;
   bottom: 54px;

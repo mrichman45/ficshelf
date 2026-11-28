@@ -2,6 +2,10 @@
 
 Each release's section here is shown at the top of its page on GitHub.
 
+## 2.3.1
+
+- A long series name gets a line of its own above the series' buttons, instead of being squeezed into a narrow column.
+
 ## 2.3.0
 
 **Podcasts** (new in the menu).
