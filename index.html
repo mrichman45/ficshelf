@@ -17,6 +17,7 @@
         <button data-view="search">Search AO3</button>
         <button data-view="history">History</button>
         <button data-view="bookmarks">Bookmarks</button>
+        <button data-view="podcasts">Podcasts</button>
         <button data-view="servers">Servers</button>
         <button data-view="updates">Updates <span id="update-badge" hidden>0</span></button>
         <button data-view="settings">Settings</button>
@@ -323,6 +324,44 @@
           <h3>Most read</h3>
           <ol id="stats-top" class="stats-top"></ol>
           <p class="muted small">Counted while a book is open and you are reading (not while the app sits idle). Incognito reading is not counted.</p>
+        </div>
+      </section>
+
+      <section id="view-podcasts" class="view">
+        <div id="pod-home">
+          <header class="bar">
+            <h2 class="bar-title">Podcasts</h2>
+            <button id="pod-refresh" title="Check for new episodes">↻ Check</button>
+          </header>
+          <form id="pod-search" class="lookup-form">
+            <input id="pod-query" type="search" placeholder="Find a podcast, or paste its feed link" />
+            <button type="submit">Find</button>
+          </form>
+          <div id="pod-results" class="opds-entries"></div>
+          <div class="tabs" role="tablist" id="pod-tabs">
+            <button data-podtab="new" role="tab" class="active">New episodes</button>
+            <button data-podtab="shows" role="tab">Shows</button>
+          </div>
+          <p id="pod-status" class="muted small"></p>
+          <div id="pod-list" class="pod-list"></div>
+        </div>
+        <div id="pod-show" hidden>
+          <header class="bar">
+            <button id="pod-back" class="icon" title="Back" aria-label="Back">←</button>
+            <h2 id="pod-show-title" class="bar-title"></h2>
+            <button id="pod-show-refresh" title="Check for new episodes">↻</button>
+          </header>
+          <div class="pod-show-head">
+            <img id="pod-show-art" alt="" />
+            <div>
+              <p id="pod-show-author" class="muted"></p>
+              <p id="pod-show-about" class="small pod-about"></p>
+              <label class="check small"><input id="pod-auto" type="checkbox" /> Download new episodes</label>
+              <label class="check small"><input id="pod-delplayed" type="checkbox" /> Delete downloads once played</label>
+              <button id="pod-unfollow">Unfollow</button>
+            </div>
+          </div>
+          <div id="pod-episodes" class="pod-list"></div>
         </div>
       </section>
 

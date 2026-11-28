@@ -446,6 +446,7 @@ function show(view) {
   window.__view = view; // for the error log: which screen she was on
   if (view === "history") renderHistoryView();
   if (view === "servers" && $("#servers-browse").hidden) renderServers();
+  if (view === "podcasts") openPodcasts();
   refreshCooldown();
   if (view === "settings") {
     renderLog();
@@ -7921,6 +7922,402 @@ async function offerPodficSave(url, book) {
   }
 }
 
+// ------------------------------------------------------------- podcasts
+//
+// Shows she follows (by their RSS feeds), their episodes, and playing them
+// in the podfic player, streamed or downloaded.
+
+const pod = { tab: "new", show: null, downloading: new Map(), checking: false };
+
+function podDate(t) {
+  if (!t) return "";
+  const d = new Date(t * 1000);
+  const days = (Date.now() - d) / 86_400_000;
+  if (days < 1) return "Today";
+  if (days < 2) return "Yesterday";
+  if (days < 7) return d.toLocaleDateString(undefined, { weekday: "long" });
+  return d.toLocaleDateString(undefined, { day: "numeric", month: "short", year: days > 300 ? "numeric" : undefined });
+}
+
+function podLength(sec) {
+  if (!sec) return "";
+  const h = Math.floor(sec / 3600);
+  const m = Math.round((sec % 3600) / 60);
+  return h ? `${h} h ${m} min` : `${m} min`;
+}
+
+function podArt(url, cls = "") {
+  if (url) {
+    const img = document.createElement("img");
+    img.src = url;
+    img.alt = "";
+    img.loading = "lazy";
+    img.referrerPolicy = "no-referrer";
+    if (cls) img.className = cls;
+    img.onerror = () => img.replaceWith(Object.assign(document.createElement("div"), { className: "pod-noart", textContent: "🎙" }));
+    return img;
+  }
+  return Object.assign(document.createElement("div"), { className: `pod-noart ${cls}`, textContent: "🎙" });
+}
+
+async function openPodcasts() {
+  if (pod.show) return renderPodShow();
+  $("#pod-home").hidden = false;
+  $("#pod-show").hidden = true;
+  await renderPodList();
+  // Check now and then while she is looking.
+  if (Date.now() - Number(pref("podChecked", "0")) > 30 * 60_000) checkPodcasts();
+}
+
+function podRefreshLists() {
+  if (!$("#view-podcasts").classList.contains("active")) return;
+  if (pod.show) renderPodShow(false);
+  else renderPodList();
+}
+
+async function renderPodList() {
+  document.querySelectorAll("#pod-tabs button").forEach((b) => b.classList.toggle("active", b.dataset.podtab === pod.tab));
+  const box = $("#pod-list");
+  let shows = [];
+  try {
+    shows = await invoke("podcast_list");
+  } catch (e) {
+    logError("podcasts", e);
+  }
+  box.textContent = "";
+  box.className = pod.tab === "shows" ? "pod-shows" : "pod-list";
+  if (!shows.length) {
+    $("#pod-status").textContent = "";
+    box.innerHTML =
+      "<p class='muted'>Not following any shows yet. Search for one above, or paste the feed link a show gives (Patreon and other private feeds work too).</p>";
+    return;
+  }
+  if (pod.tab === "shows") {
+    for (const sh of shows) {
+      const c = document.createElement("button");
+      c.className = "pod-card";
+      c.appendChild(podArt(sh.image));
+      const t = document.createElement("strong");
+      t.textContent = sh.title;
+      c.appendChild(t);
+      if (sh.unplayed) {
+        const b = document.createElement("span");
+        b.className = "pod-badge";
+        b.textContent = String(sh.unplayed);
+        c.appendChild(b);
+      }
+      c.addEventListener("click", () => {
+        pod.show = sh;
+        renderPodShow();
+      });
+      box.appendChild(c);
+    }
+    return;
+  }
+  const eps = await invoke("podcast_new").catch(() => []);
+  if (!eps.length) box.innerHTML = "<p class='muted'>All caught up.</p>";
+  for (const ep of eps) box.appendChild(episodeRow(ep, true));
+}
+
+function episodeRow(ep, withShow) {
+  const row = document.createElement("article");
+  row.className = "pod-ep";
+  row.classList.toggle("played", ep.played);
+  row.dataset.ep = String(ep.id);
+  row.appendChild(podArt(ep.image || ep.show_image));
+  const info = document.createElement("div");
+  const t = document.createElement("div");
+  t.className = "pod-ep-title";
+  t.textContent = ep.title;
+  const meta = document.createElement("div");
+  meta.className = "pod-ep-meta";
+  const left = ep.duration && ep.position > 0 ? `${podLength(ep.duration - ep.position)} left` : podLength(ep.duration);
+  meta.textContent = [withShow ? ep.show : null, podDate(ep.published), left, ep.played ? "played" : null, ep.file ? "downloaded" : null]
+    .filter(Boolean)
+    .join(" · ");
+  info.append(t, meta);
+  if (ep.position > 0 && ep.duration && !ep.played) {
+    const bar = document.createElement("div");
+    bar.className = "pod-progress";
+    const fill = document.createElement("span");
+    fill.style.width = `${Math.min(100, (ep.position / ep.duration) * 100)}%`;
+    bar.appendChild(fill);
+    info.appendChild(bar);
+  }
+  const notes = document.createElement("p");
+  notes.className = "pod-ep-notes";
+  notes.hidden = true;
+  notes.textContent = ep.description || "No notes.";
+  t.addEventListener("click", () => (notes.hidden = !notes.hidden));
+  const row2 = document.createElement("div");
+  row2.className = "row";
+  const play = document.createElement("button");
+  play.className = "primary";
+  play.textContent = listen.book?.episode === ep.id ? "▶ Playing" : ep.position > 0 && !ep.played ? "▶ Resume" : "▶ Play";
+  play.addEventListener("click", () => playEpisode(ep.id));
+  const dl = document.createElement("button");
+  const prog = pod.downloading.get(ep.id);
+  dl.textContent = ep.file ? "Remove download" : prog != null ? `Downloading ${prog}%` : "⬇ Download";
+  dl.disabled = prog != null;
+  dl.addEventListener("click", async () => {
+    if (ep.file) {
+      await call("episode_remove_download", { id: ep.id });
+      return podRefreshLists();
+    }
+    downloadEpisode(ep.id);
+  });
+  const mark = document.createElement("button");
+  mark.textContent = ep.played ? "Mark unplayed" : "Mark played";
+  mark.addEventListener("click", async () => {
+    await call("episode_position", { id: ep.id, position: 0, played: !ep.played });
+    podRefreshLists();
+  });
+  row2.append(play, dl, mark);
+  info.append(notes, row2);
+  row.appendChild(info);
+  return row;
+}
+
+async function renderPodShow(scrollTop = true) {
+  const sh = pod.show;
+  $("#pod-home").hidden = true;
+  $("#pod-show").hidden = false;
+  $("#pod-show-title").textContent = sh.title;
+  $("#pod-show-art").src = sh.image || "";
+  $("#pod-show-author").textContent = sh.author || "";
+  $("#pod-show-about").textContent = sh.description || "";
+  $("#pod-auto").checked = sh.auto_download;
+  $("#pod-delplayed").checked = sh.delete_played;
+  const box = $("#pod-episodes");
+  const eps = await invoke("podcast_episodes", { id: sh.id }).catch(() => []);
+  box.textContent = "";
+  // Long back catalogues: the first 60, then more on request.
+  const first = eps.slice(0, 60);
+  for (const ep of first) box.appendChild(episodeRow(ep, false));
+  if (eps.length > first.length) {
+    const more = document.createElement("button");
+    more.textContent = `Show all ${eps.length} episodes`;
+    more.addEventListener("click", () => {
+      more.remove();
+      for (const ep of eps.slice(60)) box.appendChild(episodeRow(ep, false));
+    });
+    box.appendChild(more);
+  }
+  if (scrollTop) $("#view-podcasts").scrollTop = 0;
+}
+
+$("#pod-back").addEventListener("click", () => {
+  pod.show = null;
+  openPodcasts();
+});
+document.querySelectorAll("#pod-tabs button").forEach((b) =>
+  b.addEventListener("click", () => {
+    pod.tab = b.dataset.podtab;
+    renderPodList();
+  }),
+);
+const savePodOptions = async () => {
+  if (!pod.show) return;
+  pod.show.auto_download = $("#pod-auto").checked;
+  pod.show.delete_played = $("#pod-delplayed").checked;
+  await call("podcast_options", { id: pod.show.id, autoDownload: pod.show.auto_download, deletePlayed: pod.show.delete_played });
+};
+$("#pod-auto").addEventListener("change", savePodOptions);
+$("#pod-delplayed").addEventListener("change", savePodOptions);
+$("#pod-unfollow").addEventListener("click", async () => {
+  const sh = pod.show;
+  if (!sh || !(await confirmAsk(`Unfollow “${sh.title}”? Its downloaded episodes are deleted too.`))) return;
+  await call("podcast_unsubscribe", { id: sh.id });
+  pod.show = null;
+  openPodcasts();
+});
+$("#pod-show-refresh").addEventListener("click", () => pod.show && checkPodcasts(pod.show.id, true));
+$("#pod-refresh").addEventListener("click", () => checkPodcasts(null, true));
+
+/// Look for new episodes (one show, or all), then fetch the ones set to
+/// download by themselves.
+async function checkPodcasts(id = null, loud = false) {
+  if (pod.checking) return;
+  pod.checking = true;
+  $("#pod-status").textContent = "Checking for new episodes…";
+  try {
+    const r = await invoke("podcast_refresh", { id });
+    if (!id) setPref("podChecked", String(Date.now()));
+    $("#pod-status").textContent = r.new ? `${r.new} new episode${r.new === 1 ? "" : "s"}.` : loud ? "No new episodes." : "";
+    for (const p of r.problems) logError("podcast check", p);
+    if (r.problems.length && loud) toast(`${r.problems.length} show${r.problems.length === 1 ? "" : "s"} could not be checked (see the error log).`, true, false);
+    podRefreshLists();
+    for (const epId of r.to_download) await downloadEpisode(epId, true);
+  } catch (e) {
+    $("#pod-status").textContent = "";
+    if (loud) toast(`Could not check: ${e}`, true);
+  } finally {
+    pod.checking = false;
+  }
+}
+
+async function downloadEpisode(id, quiet = false) {
+  if (pod.downloading.has(id)) return;
+  pod.downloading.set(id, 0);
+  podRefreshLists();
+  try {
+    await invoke("episode_download", { id });
+    if (!quiet) toast("Downloaded.");
+  } catch (e) {
+    logError("episode download", e);
+    if (!quiet) toast(`Could not download it: ${e}`, true, false);
+  } finally {
+    pod.downloading.delete(id);
+    podRefreshLists();
+  }
+}
+
+onEvent("episode-progress", ({ payload }) => {
+  const { id, got, total } = payload || {};
+  if (!pod.downloading.has(id)) return;
+  const pct = total ? Math.min(99, Math.floor((got / total) * 100)) : 0;
+  pod.downloading.set(id, pct);
+  const btn = document.querySelector(`.pod-ep[data-ep="${id}"] .row button:nth-child(2)`);
+  if (btn) btn.textContent = total ? `Downloading ${pct}%` : `Downloading ${(got / 1048576).toFixed(0)} MB`;
+});
+
+$("#pod-search").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const q = $("#pod-query").value.trim();
+  const box = $("#pod-results");
+  box.textContent = "";
+  if (!q) return;
+  // A pasted feed link: follow it straight away.
+  if (/^https?:\/\//i.test(q)) {
+    $("#pod-status").textContent = "Reading the feed…";
+    try {
+      const id = await invoke("podcast_subscribe", { feedUrl: q });
+      $("#pod-query").value = "";
+      $("#pod-status").textContent = "";
+      const shows = await invoke("podcast_list");
+      pod.show = shows.find((s) => s.id === id) || null;
+      if (pod.show) renderPodShow();
+    } catch (err) {
+      $("#pod-status").textContent = String(err);
+    }
+    return;
+  }
+  $("#pod-status").textContent = "Searching…";
+  let found = [];
+  try {
+    found = await invoke("podcast_search", { term: q });
+  } catch (err) {
+    $("#pod-status").textContent = String(err);
+    return;
+  }
+  $("#pod-status").textContent = found.length ? "" : "Nothing found. If the show gives a feed link, paste it instead.";
+  const following = new Set((await invoke("podcast_list").catch(() => [])).map((s) => s.feed_url));
+  for (const f of found) {
+    const card = document.createElement("article");
+    card.className = "lookup-card";
+    card.appendChild(podArt(f.image));
+    const info = document.createElement("div");
+    const t = document.createElement("strong");
+    t.textContent = f.title;
+    const sub = document.createElement("div");
+    sub.className = "muted small";
+    sub.textContent = [f.author, f.genre, f.episodes ? `${f.episodes} episodes` : null].filter(Boolean).join(" · ");
+    const btn = document.createElement("button");
+    btn.className = "primary";
+    btn.textContent = following.has(f.feed_url) ? "Following" : "Follow";
+    btn.disabled = following.has(f.feed_url);
+    btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      btn.textContent = "Following…";
+      try {
+        await invoke("podcast_subscribe", { feedUrl: f.feed_url });
+        btn.textContent = "Following";
+        toast(`Following ${f.title}.`);
+        renderPodList();
+      } catch (err) {
+        btn.disabled = false;
+        btn.textContent = "Follow";
+        toast(`Could not follow it: ${err}`, true, false);
+      }
+    });
+    info.append(t, sub, btn);
+    card.appendChild(info);
+    box.appendChild(card);
+  }
+});
+
+/// Play an episode in the podfic player: its download if there is one,
+/// otherwise streamed from the feed's address.
+async function playEpisode(id) {
+  let ep;
+  try {
+    ep = await invoke("episode_open", { id });
+  } catch (e) {
+    return toast(String(e), true);
+  }
+  if (listen.book?.episode === ep.id) {
+    showListen();
+    if (listen.audio.paused) togglePlay();
+    return;
+  }
+  savePodficPlace(true);
+  listen.audio.pause();
+  const src = ep.file || ep.audio_url;
+  listen.book = {
+    id: null,
+    episode: ep.id,
+    stream: !ep.file,
+    path: src,
+    title: ep.title,
+    author: ep.show,
+    position: String(ep.played ? 0 : ep.position || 0),
+  };
+  $("#listen-error").hidden = true;
+  $("#listen-title").textContent = ep.title;
+  $("#listen-author").textContent = ep.show;
+  $("#mini-title").textContent = ep.title;
+  $(".listen-label").textContent = "Podcast";
+  $("#listen-art").replaceChildren(podArt(ep.image || ep.show_image));
+  setMediaSession(listen.book);
+  const a = listen.audio;
+  const start = ep.played ? 0 : ep.position || 0;
+  a.addEventListener(
+    "loadedmetadata",
+    () => {
+      if (listen.book?.episode !== ep.id) return;
+      if (start > 0 && start < a.duration - 1) a.currentTime = Math.max(0, start - 3);
+      a.playbackRate = Number(pref("podcastSpeed", pref("podficSpeed", "1"))) || 1;
+      a.play().catch(() => {});
+      renderPodfic();
+    },
+    { once: true },
+  );
+  if (listen.blobUrl) {
+    URL.revokeObjectURL(listen.blobUrl);
+    listen.blobUrl = null;
+  }
+  $("#listen-now").textContent = ep.file ? "Loading…" : "Connecting…";
+  if (nativeAudio) {
+    if (ep.file) nativeAudio.open(ep.file, ep.title, ep.show);
+    else nativeAudio.openUrl(ep.audio_url, ep.title, ep.show);
+  } else {
+    a.src = ep.file ? convertFileSrc(ep.file) : ep.audio_url;
+    a.load();
+  }
+  showListen();
+  podRefreshLists();
+}
+
+// New episodes are looked for a while after FicShelf starts, at most every
+// couple of hours.
+setTimeout(() => {
+  if (Date.now() - Number(pref("podChecked", "0")) > 2 * 3600_000) {
+    invoke("podcast_list")
+      .then((l) => l.length && checkPodcasts())
+      .catch(() => {});
+  }
+}, 15_000);
+
 // --------------------------------------------------------------- podfic
 //
 // Podfics are audio files in the library. One plays at a time; it keeps
@@ -8069,6 +8466,7 @@ async function openPodfic(book) {
   listen.audio.pause();
   listen.book = fresh;
   const a = listen.audio;
+  $(".listen-label").textContent = "Podfic";
   $("#listen-error").hidden = true;
   $("#listen-title").textContent = fresh.title;
   $("#listen-author").textContent = fresh.author || "";
@@ -8263,6 +8661,19 @@ function savePodficPlace(force = false) {
   let pos = a.currentTime;
   if (a.ended) pos = 0; // finished: next time starts from the top
   listen.book.position = pos.toFixed(1);
+  if (listen.book.episode) {
+    const dur = a.duration;
+    // The last half minute is usually the outro: count it as played.
+    const done = a.ended || (Number.isFinite(dur) && dur > 120 && dur - a.currentTime < 30);
+    invoke("episode_position", {
+      id: listen.book.episode,
+      position: done ? 0 : pos,
+      played: done ? true : null,
+    })
+      .then(() => done && !listen.book?.markedPlayed && (listen.book.markedPlayed = true) && podRefreshLists())
+      .catch(() => {});
+    return;
+  }
   if (listen.book.stream) {
     // Not a library item: its place is kept by its address.
     try {

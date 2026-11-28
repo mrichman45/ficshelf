@@ -2,6 +2,16 @@
 
 Each release's section here is shown at the top of its page on GitHub.
 
+## 2.3.0
+
+**Podcasts** (new in the menu).
+
+- **Find shows** by name (from Apple's podcast directory), or **paste a feed link**: any show with an RSS feed, including private Patreon or Supercast feeds.
+- **New episodes** across all your shows, newest first (ones you've started come first), and each show's full episode list with notes, dates, lengths and how much is left.
+- **Stream or download**: play straight away, or download for offline listening (into Podcasts/<show> beside your books). Per show: download new episodes by themselves, and delete downloads once played.
+- Plays in the **podfic player**: keeps going with the screen off, lock-screen controls, back 15 / forward 30, speed, sleep timer, and your place kept in every episode. An episode counts as played in its last half minute.
+- New episodes are looked for when you open Podcasts and a little after FicShelf starts (at most every couple of hours), or with ↻ Check.
+
 ## 2.2.0
 
 A proper webtoon reader.

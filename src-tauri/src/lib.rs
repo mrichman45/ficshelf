@@ -20,6 +20,7 @@ mod trackers;
 mod epubfix;
 mod lookup_word;
 mod ao3meta;
+mod podcast;
 mod mobi;
 mod creds;
 mod db;
@@ -1988,6 +1989,237 @@ fn remove_font(app: tauri::AppHandle, file: String) -> Result<(), String> {
     std::fs::remove_file(fonts_dir(&app)?.join(&file)).map_err(err)
 }
 
+// ------------------------------------------------------------- podcasts
+
+#[tauri::command]
+async fn podcast_search(term: String) -> Result<Vec<podcast::Found>, String> {
+    if term.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    podcast::search(&term).await.map_err(chain)
+}
+
+/// Read a feed and save what's new. `first` = she has just followed it.
+async fn refresh_feed(state: &AppState, id: Option<i64>, url: &str) -> Result<(i64, Vec<i64>), String> {
+    let mut show = podcast::fetch(url).await.map_err(chain)?;
+    show.episodes.sort_by(|a, b| b.published.cmp(&a.published));
+    let conn = state.conn.lock().map_err(err)?;
+    let first = id.is_none();
+    let id = db::save_podcast(&conn, url, &show).map_err(chain)?;
+    if let Some(new_url) = show.moved_to.as_deref().filter(|u| *u != url && u.starts_with("http")) {
+        db::move_podcast(&conn, id, new_url).ok();
+    }
+    let fresh = db::save_episodes(&conn, id, &show.episodes, first).map_err(chain)?;
+    Ok((id, fresh))
+}
+
+/// Follow a show by its feed address.
+#[tauri::command]
+async fn podcast_subscribe(state: State<'_, AppState>, feed_url: String) -> Result<i64, String> {
+    let url = feed_url.trim().to_string();
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err("that is not a web address".into());
+    }
+    let known = {
+        let conn = state.conn.lock().map_err(err)?;
+        db::podcasts(&conn).map_err(chain)?.into_iter().find(|p| p.feed_url == url).map(|p| p.id)
+    };
+    if let Some(id) = known {
+        return Ok(id);
+    }
+    Ok(refresh_feed(&state, None, &url).await?.0)
+}
+
+#[tauri::command]
+fn podcast_list(state: State<'_, AppState>) -> Result<Vec<db::PodcastRow>, String> {
+    let conn = state.conn.lock().map_err(err)?;
+    db::podcasts(&conn).map_err(chain)
+}
+
+#[tauri::command]
+fn podcast_episodes(state: State<'_, AppState>, id: i64) -> Result<Vec<db::EpisodeRow>, String> {
+    let conn = state.conn.lock().map_err(err)?;
+    db::episodes(&conn, id).map_err(chain)
+}
+
+#[tauri::command]
+fn podcast_new(state: State<'_, AppState>) -> Result<Vec<db::EpisodeRow>, String> {
+    let conn = state.conn.lock().map_err(err)?;
+    db::new_episodes(&conn, 40).map_err(chain)
+}
+
+#[derive(Serialize)]
+struct Refreshed {
+    new: usize,
+    /// New episodes of shows set to download automatically.
+    to_download: Vec<i64>,
+    problems: Vec<String>,
+}
+
+/// Check followed shows for new episodes (one, or all), a feed at a time.
+#[tauri::command]
+async fn podcast_refresh(state: State<'_, AppState>, id: Option<i64>) -> Result<Refreshed, String> {
+    let shows: Vec<db::PodcastRow> = {
+        let conn = state.conn.lock().map_err(err)?;
+        db::podcasts(&conn).map_err(chain)?.into_iter().filter(|p| id.map_or(true, |i| i == p.id)).collect()
+    };
+    let mut out = Refreshed { new: 0, to_download: Vec::new(), problems: Vec::new() };
+    for show in shows {
+        match refresh_feed(&state, Some(show.id), &show.feed_url).await {
+            Ok((_, fresh)) => {
+                out.new += fresh.len();
+                if show.auto_download {
+                    out.to_download.extend(fresh.iter().take(3));
+                }
+            }
+            Err(e) => out.problems.push(format!("{}: {e}", show.title)),
+        }
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+fn podcast_options(state: State<'_, AppState>, id: i64, auto_download: bool, delete_played: bool) -> Result<(), String> {
+    let conn = state.conn.lock().map_err(err)?;
+    db::set_podcast_options(&conn, id, auto_download, delete_played).map_err(chain)
+}
+
+#[tauri::command]
+fn podcast_unsubscribe(state: State<'_, AppState>, id: i64) -> Result<(), String> {
+    let conn = state.conn.lock().map_err(err)?;
+    for f in db::delete_podcast(&conn, id).map_err(chain)? {
+        std::fs::remove_file(f).ok();
+    }
+    Ok(())
+}
+
+/// An episode to play: its downloaded file (let through to the player on
+/// computers) or its address on the web.
+#[tauri::command]
+fn episode_open(app: tauri::AppHandle, state: State<'_, AppState>, id: i64) -> Result<db::EpisodeRow, String> {
+    let conn = state.conn.lock().map_err(err)?;
+    let mut ep = db::episode(&conn, id).map_err(chain)?.ok_or("that episode is gone")?;
+    if let Some(f) = ep.file.as_deref() {
+        if Path::new(f).is_file() {
+            app.asset_protocol_scope().allow_file(f).ok();
+        } else {
+            db::set_episode_file(&conn, id, None).ok();
+            ep.file = None;
+        }
+    }
+    Ok(ep)
+}
+
+/// Keep her place in an episode; at the end it counts as played, and its
+/// download goes if the show is set to delete played episodes.
+#[tauri::command]
+fn episode_position(state: State<'_, AppState>, id: i64, position: f64, played: Option<bool>) -> Result<(), String> {
+    let conn = state.conn.lock().map_err(err)?;
+    db::set_episode_position(&conn, id, position, played).map_err(chain)?;
+    if played == Some(true) {
+        let ep = db::episode(&conn, id).map_err(chain)?;
+        let show = ep.as_ref().and_then(|e| db::podcasts(&conn).ok()?.into_iter().find(|p| p.id == e.podcast_id));
+        if let (Some(ep), Some(show)) = (ep, show) {
+            if show.delete_played {
+                if let Some(f) = ep.file {
+                    std::fs::remove_file(f).ok();
+                    db::set_episode_file(&conn, id, None).ok();
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Download an episode from the address in its feed, into Podcasts/<show>.
+#[tauri::command]
+async fn episode_download(app: tauri::AppHandle, state: State<'_, AppState>, id: i64) -> Result<String, String> {
+    use std::io::Write;
+    use tauri::Emitter;
+    let ep = {
+        let conn = state.conn.lock().map_err(err)?;
+        db::episode(&conn, id).map_err(chain)?.ok_or("that episode is gone")?
+    };
+    if let Some(f) = ep.file.as_deref().filter(|f| Path::new(f).is_file()) {
+        return Ok(f.to_string());
+    }
+    let mut resp = podcast::client()
+        .map_err(chain)?
+        .get(&ep.audio_url)
+        .send()
+        .await
+        .map_err(|e| format!("could not reach the episode: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("the episode's address answered {}", resp.status()));
+    }
+    let total = resp.content_length().or(ep.size.map(|s| s as u64));
+    let ext = {
+        let from_type = match ep.audio_type.as_deref().unwrap_or("") {
+            t if t.contains("mp4") || t.contains("m4a") => Some("m4a"),
+            t if t.contains("ogg") || t.contains("opus") => Some("ogg"),
+            t if t.contains("aac") => Some("aac"),
+            t if t.contains("mpeg") || t.contains("mp3") => Some("mp3"),
+            _ => None,
+        };
+        let from_url = resp
+            .url()
+            .path()
+            .rsplit('.')
+            .next()
+            .map(str::to_ascii_lowercase)
+            .filter(|e| ["mp3", "m4a", "aac", "ogg", "opus", "m4b"].contains(&e.as_str()));
+        from_url.or(from_type.map(str::to_string)).unwrap_or_else(|| "mp3".into())
+    };
+    let dir = state
+        .library_dir
+        .lock()
+        .map_err(err)?
+        .join("Podcasts")
+        .join(util::safe_filename(&ep.show, "Podcast"));
+    std::fs::create_dir_all(&dir).map_err(err)?;
+    let stem = util::safe_filename(&ep.title, "Episode");
+    let path = dir.join(format!("{stem}.{ext}"));
+    let tmp = dir.join(format!(".{stem}.{ext}.part"));
+    let mut out = std::fs::File::create(&tmp).map_err(err)?;
+    let mut got: u64 = 0;
+    let mut last = std::time::Instant::now();
+    let res: Result<(), String> = async {
+        while let Some(chunk) = resp.chunk().await.map_err(|e| format!("the download stopped: {e}"))? {
+            out.write_all(&chunk).map_err(err)?;
+            got += chunk.len() as u64;
+            if last.elapsed().as_millis() > 400 {
+                last = std::time::Instant::now();
+                app.emit("episode-progress", serde_json::json!({ "id": id, "got": got, "total": total })).ok();
+            }
+        }
+        out.flush().map_err(err)
+    }
+    .await;
+    drop(out);
+    if let Err(e) = res {
+        std::fs::remove_file(&tmp).ok();
+        return Err(e);
+    }
+    util::place_file(&tmp, &path).map_err(|e| {
+        std::fs::remove_file(&tmp).ok();
+        err(e)
+    })?;
+    let p = path.to_string_lossy().to_string();
+    let conn = state.conn.lock().map_err(err)?;
+    db::set_episode_file(&conn, id, Some(&p)).map_err(chain)?;
+    app.emit("episode-progress", serde_json::json!({ "id": id, "got": got, "total": got, "done": true })).ok();
+    Ok(p)
+}
+
+#[tauri::command]
+fn episode_remove_download(state: State<'_, AppState>, id: i64) -> Result<(), String> {
+    let conn = state.conn.lock().map_err(err)?;
+    if let Some(f) = db::episode(&conn, id).map_err(chain)?.and_then(|e| e.file) {
+        std::fs::remove_file(f).ok();
+    }
+    db::set_episode_file(&conn, id, None).map_err(chain)
+}
+
 // ------------------------------------------------------- notes export
 
 /// Write an exported text file (a book's highlights and notes) into the
@@ -3216,6 +3448,18 @@ pub fn run() {
             set_webtoon,
             open_site_window,
             save_export,
+            podcast_search,
+            podcast_subscribe,
+            podcast_list,
+            podcast_episodes,
+            podcast_new,
+            podcast_refresh,
+            podcast_options,
+            podcast_unsubscribe,
+            episode_open,
+            episode_position,
+            episode_download,
+            episode_remove_download,
             list_fonts,
             add_font,
             font_data,

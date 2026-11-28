@@ -160,6 +160,39 @@ fn add_columns(conn: &Connection) -> Result<()> {
         );
         -- OPDS book servers (Komga, Kavita, Calibre-Web…). The password is
         -- kept in the system keyring where there is one; on a phone, here.
+        -- Podcasts she follows, and their episodes (from each show's RSS
+        -- feed). `file` is set once an episode is downloaded.
+        CREATE TABLE IF NOT EXISTS podcasts (
+            id            INTEGER PRIMARY KEY,
+            feed_url      TEXT NOT NULL UNIQUE,
+            title         TEXT NOT NULL,
+            author        TEXT,
+            image         TEXT,
+            description   TEXT,
+            added_at      INTEGER NOT NULL,
+            checked_at    INTEGER,
+            auto_download INTEGER NOT NULL DEFAULT 0,
+            delete_played INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS episodes (
+            id          INTEGER PRIMARY KEY,
+            podcast_id  INTEGER NOT NULL,
+            guid        TEXT NOT NULL,
+            title       TEXT NOT NULL,
+            published   INTEGER,
+            duration    INTEGER,
+            audio_url   TEXT NOT NULL,
+            audio_type  TEXT,
+            size        INTEGER,
+            description TEXT,
+            image       TEXT,
+            position    REAL NOT NULL DEFAULT 0,
+            played      INTEGER NOT NULL DEFAULT 0,
+            file        TEXT,
+            added_at    INTEGER NOT NULL,
+            UNIQUE (podcast_id, guid)
+        );
+        CREATE INDEX IF NOT EXISTS episodes_by_show ON episodes (podcast_id, published);
         CREATE TABLE IF NOT EXISTS opds_servers (
             id       INTEGER PRIMARY KEY,
             name     TEXT NOT NULL,
@@ -295,6 +328,211 @@ pub fn finished_at(conn: &Connection) -> Result<Vec<i64>> {
     let mut st = conn.prepare("SELECT COALESCE(marks_at, last_opened_at, 0) FROM books WHERE status = 'finished'")?;
     let rows = st.query_map([], |r| r.get::<_, i64>(0))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+// ------------------------------------------------------------- podcasts
+
+#[derive(serde::Serialize, Clone)]
+pub struct PodcastRow {
+    pub id: i64,
+    pub feed_url: String,
+    pub title: String,
+    pub author: Option<String>,
+    pub image: Option<String>,
+    pub description: Option<String>,
+    pub checked_at: Option<i64>,
+    pub auto_download: bool,
+    pub delete_played: bool,
+    pub unplayed: i64,
+    pub latest: Option<i64>,
+}
+
+#[derive(serde::Serialize, Clone)]
+pub struct EpisodeRow {
+    pub id: i64,
+    pub podcast_id: i64,
+    pub show: String,
+    pub show_image: Option<String>,
+    pub title: String,
+    pub published: Option<i64>,
+    pub duration: Option<i64>,
+    pub audio_url: String,
+    pub audio_type: Option<String>,
+    pub size: Option<i64>,
+    pub description: Option<String>,
+    pub image: Option<String>,
+    pub position: f64,
+    pub played: bool,
+    pub file: Option<String>,
+}
+
+const EPISODE_COLS: &str = "e.id, e.podcast_id, p.title, p.image, e.title, e.published, e.duration, e.audio_url,
+     e.audio_type, e.size, e.description, e.image, e.position, e.played, e.file";
+
+fn episode_row(r: &rusqlite::Row) -> rusqlite::Result<EpisodeRow> {
+    Ok(EpisodeRow {
+        id: r.get(0)?,
+        podcast_id: r.get(1)?,
+        show: r.get(2)?,
+        show_image: r.get(3)?,
+        title: r.get(4)?,
+        published: r.get(5)?,
+        duration: r.get(6)?,
+        audio_url: r.get(7)?,
+        audio_type: r.get(8)?,
+        size: r.get(9)?,
+        description: r.get(10)?,
+        image: r.get(11)?,
+        position: r.get(12)?,
+        played: r.get::<_, i64>(13)? != 0,
+        file: r.get(14)?,
+    })
+}
+
+pub fn podcasts(conn: &Connection) -> Result<Vec<PodcastRow>> {
+    let mut st = conn.prepare(
+        "SELECT p.id, p.feed_url, p.title, p.author, p.image, p.description, p.checked_at, p.auto_download,
+                p.delete_played,
+                (SELECT COUNT(*) FROM episodes e WHERE e.podcast_id = p.id AND e.played = 0),
+                (SELECT MAX(published) FROM episodes e WHERE e.podcast_id = p.id)
+         FROM podcasts p ORDER BY p.title COLLATE NOCASE",
+    )?;
+    let rows = st.query_map([], |r| {
+        Ok(PodcastRow {
+            id: r.get(0)?,
+            feed_url: r.get(1)?,
+            title: r.get(2)?,
+            author: r.get(3)?,
+            image: r.get(4)?,
+            description: r.get(5)?,
+            checked_at: r.get(6)?,
+            auto_download: r.get::<_, i64>(7)? != 0,
+            delete_played: r.get::<_, i64>(8)? != 0,
+            unplayed: r.get(9)?,
+            latest: r.get(10)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Follow a show (or refresh one already followed); returns its id.
+pub fn save_podcast(conn: &Connection, feed_url: &str, show: &crate::podcast::Show) -> Result<i64> {
+    conn.execute(
+        "INSERT INTO podcasts(feed_url, title, author, image, description, added_at, checked_at)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?6)
+         ON CONFLICT(feed_url) DO UPDATE SET title = excluded.title, author = excluded.author,
+           image = COALESCE(excluded.image, podcasts.image), description = excluded.description,
+           checked_at = excluded.checked_at",
+        params![feed_url, show.title, show.author, show.image, show.description, now()],
+    )?;
+    Ok(conn.query_row("SELECT id FROM podcasts WHERE feed_url = ?1", params![feed_url], |r| r.get(0))?)
+}
+
+/// The show moved to a new feed address (itunes:new-feed-url).
+pub fn move_podcast(conn: &Connection, id: i64, feed_url: &str) -> Result<()> {
+    conn.execute("UPDATE OR IGNORE podcasts SET feed_url = ?2 WHERE id = ?1", params![id, feed_url])?;
+    Ok(())
+}
+
+/// Add the feed's episodes, keeping her place and downloads in those already
+/// known. Returns the ids of the new ones, newest first.
+pub fn save_episodes(conn: &Connection, podcast_id: i64, eps: &[crate::podcast::Episode], first_time: bool) -> Result<Vec<i64>> {
+    let mut fresh = Vec::new();
+    let t = now();
+    for e in eps {
+        let inserted = conn.execute(
+            "INSERT OR IGNORE INTO episodes(podcast_id, guid, title, published, duration, audio_url, audio_type,
+               size, description, image, played, added_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                podcast_id,
+                e.guid,
+                e.title,
+                e.published,
+                e.duration,
+                e.audio_url,
+                e.audio_type,
+                e.size,
+                e.description,
+                e.image,
+                // A show's back catalogue doesn't all count as unplayed:
+                // only its latest few do when she first follows it.
+                i64::from(first_time && fresh.len() >= 3),
+                t
+            ],
+        )?;
+        if inserted > 0 {
+            fresh.push(conn.last_insert_rowid());
+        } else {
+            conn.execute(
+                "UPDATE episodes SET title = ?3, published = COALESCE(?4, published), duration = COALESCE(?5, duration),
+                   audio_url = ?6, audio_type = ?7, size = COALESCE(?8, size), description = ?9, image = ?10
+                 WHERE podcast_id = ?1 AND guid = ?2",
+                params![podcast_id, e.guid, e.title, e.published, e.duration, e.audio_url, e.audio_type, e.size, e.description, e.image],
+            )?;
+        }
+    }
+    conn.execute("UPDATE podcasts SET checked_at = ?2 WHERE id = ?1", params![podcast_id, t])?;
+    Ok(fresh)
+}
+
+pub fn episodes(conn: &Connection, podcast_id: i64) -> Result<Vec<EpisodeRow>> {
+    let sql = format!(
+        "SELECT {EPISODE_COLS} FROM episodes e JOIN podcasts p ON p.id = e.podcast_id
+         WHERE e.podcast_id = ?1 ORDER BY COALESCE(e.published, e.added_at) DESC, e.id DESC"
+    );
+    let mut st = conn.prepare(&sql)?;
+    let rows = st.query_map(params![podcast_id], episode_row)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The latest unplayed (or started) episodes across every show.
+pub fn new_episodes(conn: &Connection, limit: i64) -> Result<Vec<EpisodeRow>> {
+    let sql = format!(
+        "SELECT {EPISODE_COLS} FROM episodes e JOIN podcasts p ON p.id = e.podcast_id
+         WHERE e.played = 0 ORDER BY (e.position > 0) DESC, COALESCE(e.published, e.added_at) DESC LIMIT ?1"
+    );
+    let mut st = conn.prepare(&sql)?;
+    let rows = st.query_map(params![limit], episode_row)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub fn episode(conn: &Connection, id: i64) -> Result<Option<EpisodeRow>> {
+    let sql = format!("SELECT {EPISODE_COLS} FROM episodes e JOIN podcasts p ON p.id = e.podcast_id WHERE e.id = ?1");
+    Ok(conn.query_row(&sql, params![id], episode_row).optional()?)
+}
+
+pub fn set_episode_position(conn: &Connection, id: i64, position: f64, played: Option<bool>) -> Result<()> {
+    match played {
+        Some(p) => conn.execute(
+            "UPDATE episodes SET position = ?2, played = ?3 WHERE id = ?1",
+            params![id, position, i64::from(p)],
+        )?,
+        None => conn.execute("UPDATE episodes SET position = ?2 WHERE id = ?1", params![id, position])?,
+    };
+    Ok(())
+}
+
+pub fn set_episode_file(conn: &Connection, id: i64, file: Option<&str>) -> Result<()> {
+    conn.execute("UPDATE episodes SET file = ?2 WHERE id = ?1", params![id, file])?;
+    Ok(())
+}
+
+pub fn set_podcast_options(conn: &Connection, id: i64, auto_download: bool, delete_played: bool) -> Result<()> {
+    conn.execute(
+        "UPDATE podcasts SET auto_download = ?2, delete_played = ?3 WHERE id = ?1",
+        params![id, i64::from(auto_download), i64::from(delete_played)],
+    )?;
+    Ok(())
+}
+
+/// Stop following a show; returns its downloaded files.
+pub fn delete_podcast(conn: &Connection, id: i64) -> Result<Vec<String>> {
+    let mut st = conn.prepare("SELECT file FROM episodes WHERE podcast_id = ?1 AND file IS NOT NULL")?;
+    let files: Vec<String> = st.query_map(params![id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    conn.execute("DELETE FROM episodes WHERE podcast_id = ?1", params![id])?;
+    conn.execute("DELETE FROM podcasts WHERE id = ?1", params![id])?;
+    Ok(files)
 }
 
 pub struct TrackerAccount {
