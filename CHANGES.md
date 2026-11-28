@@ -2,6 +2,10 @@
 
 Each release's section here is shown at the top of its page on GitHub.
 
+## 2.3.2
+
+- Drop-down menus (sort order, grouping and others) are readable on Linux: they no longer take a light background from the system theme under FicShelf's dark theme.
+
 ## 2.3.1
 
 - A long series name gets a line of its own above the series' buttons, instead of being squeezed into a narrow column.
