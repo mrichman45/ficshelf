@@ -2,6 +2,13 @@
 
 Each release's section here is shown at the top of its page on GitHub.
 
+## 2.3.3
+
+- **Update from the right-click menu**: right-click FicShelf in the application menu or on the taskbar → **Check for updates now**. FicShelf downloads the new version and installs it itself (on CachyOS/Arch it asks for your password, as for any system program; on Windows the installer opens), then starts again. The banner's button is now **Update now** too.
+- **Open previous version** (same menu, and Settings → About and help): the version before the last update is kept, in case a new one misbehaves.
+- Only one FicShelf opens at a time: starting it again brings the open one to the front.
+- Install 2.3.3 by hand once (on CachyOS: unpack it and run `sudo ./install-local.sh`); updates after that can come from the menu.
+
 ## 2.3.2
 
 - Drop-down menus (sort order, grouping and others) are readable on Linux: they no longer take a light background from the system theme under FicShelf's dark theme.

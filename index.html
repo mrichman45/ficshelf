@@ -691,6 +691,7 @@
             <button id="btn-welcome-again">Show the welcome again</button>
           </div>
           <label class="check"><input type="checkbox" id="auto-update-check" /> Check for new versions once a day</label>
+          <div class="row"><button id="btn-open-previous" hidden>Open previous version</button></div>
           <p id="about-status" class="muted"></p>
           <p class="muted">
             <strong>Report a problem</strong> opens your email app with the
@@ -1050,6 +1051,17 @@
         <button id="ocr-done">Done</button>
       </div>
       <p class="muted small">Read on this device (Tesseract). Translate opens Google Translate with the text.</p>
+    </dialog>
+
+    <dialog id="update-dialog" class="sheet">
+      <h3>Update FicShelf</h3>
+      <p id="update-status">Checking for a new version…</p>
+      <div id="update-busy" class="busy" hidden><div class="busy-track"><div class="busy-fill"></div></div></div>
+      <div class="row">
+        <button id="update-go" class="primary" hidden>Update now</button>
+        <button id="update-notes" hidden>What's new</button>
+        <button id="update-close">Close</button>
+      </div>
     </dialog>
 
     <dialog id="side-picker" class="sheet">

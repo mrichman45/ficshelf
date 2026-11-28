@@ -28,7 +28,7 @@ refresh() {
 
 uninstall() {
   # Both names, so an install from an older copy of this script goes too.
-  rm -f "$PREFIX/bin/ficshelf" \
+  rm -f "$PREFIX/bin/ficshelf" "$PREFIX/bin/ficshelf-previous" \
         "$PREFIX/share/applications/$APP_ID.desktop" \
         "$PREFIX/share/applications/ficshelf.desktop"
   for size in 32x32 128x128 256x256 512x512; do
@@ -50,6 +50,11 @@ if [[ ! -x "$BIN" ]]; then
   exit 1
 fi
 
+# Keep the version being replaced, for "Open previous version" (only when
+# it really is a different program).
+if [[ -x "$PREFIX/bin/ficshelf" ]] && ! cmp -s "$PREFIX/bin/ficshelf" "$BIN"; then
+  install -Dm755 "$PREFIX/bin/ficshelf" "$PREFIX/bin/ficshelf-previous"
+fi
 install -Dm755 "$BIN" "$PREFIX/bin/ficshelf"
 install -Dm644 "$ICONS/32x32.png"       "$PREFIX/share/icons/hicolor/32x32/apps/ficshelf.png"
 install -Dm644 "$ICONS/128x128.png"     "$PREFIX/share/icons/hicolor/128x128/apps/ficshelf.png"
@@ -70,6 +75,15 @@ Terminal=false
 Categories=Office;Viewer;
 Keywords=ebook;epub;pdf;comic;cbz;fanfiction;ao3;
 StartupWMClass=ficshelf
+Actions=update;$( [[ -x "$PREFIX/bin/ficshelf-previous" ]] && echo "previous;" )
+
+# The right-click menu on FicShelf's menu entry and taskbar icon.
+[Desktop Action update]
+Name=Check for updates now
+Icon=system-software-update
+Exec=$PREFIX/bin/ficshelf --update
+$( [[ -x "$PREFIX/bin/ficshelf-previous" ]] && printf '%s\n' \
+  "" "[Desktop Action previous]" "Name=Open previous version" "Icon=document-open-recent" "Exec=$PREFIX/bin/ficshelf-previous" )
 EOF
 
 # An older copy of this script used a different file name; drop it so the

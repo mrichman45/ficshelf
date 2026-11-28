@@ -31,6 +31,7 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 
 zip = { version = "2", default-features = false, features = ["deflate"] }
 flate2 = "1"
+tar = "0.4"
 # Cover thumbnails (decode the common formats, write JPEG).
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 # Comics kept as RAR (CBR) and 7-Zip (CB7).
@@ -53,6 +54,21 @@ base64 = "0.22"
 # crypto-rust encrypts the password on its way over D-Bus to the Secret Service.
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
+# One FicShelf at a time: "Check for updates now" from the icon's menu
+# reaches the copy already open.
+tauri-plugin-single-instance = "2"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+# The taskbar right-click list (jump list).
+windows = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_System_Variant",
+  "Win32_UI_Shell",
+  "Win32_UI_Shell_Common",
+  "Win32_UI_Shell_PropertiesSystem",
+] }
 
 [features]
 # Tauri wants this when building without the default custom-protocol feature

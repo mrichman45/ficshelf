@@ -7432,9 +7432,124 @@ async function checkForNewVersion({ quiet }) {
 }
 
 $("#app-update-get").addEventListener("click", () => {
+  // Computers installed the usual way update themselves.
+  if (selfUpdate.kind && selfUpdate.kind !== "manual") {
+    $("#app-update").hidden = true;
+    return openUpdateDialog();
+  }
   invoke("open_link", { url: $("#app-update").dataset.download }).catch((e) => toast(String(e), true));
   if (IS_ANDROID) toast("When the download finishes, open it and tap Update. Your library stays as it is.");
 });
+
+// ----------------------------------------------------------- self-update
+//
+// "Check for updates now" (from FicShelf's icon's right-click menu, or the
+// banner's Update now): FicShelf downloads the new version and installs it
+// the way it was installed, keeping the old one for "Open previous version".
+
+const selfUpdate = { kind: null, hasPrevious: false, page: "", running: false };
+
+async function loadUpdateKind() {
+  if (IS_ANDROID) return;
+  try {
+    [selfUpdate.kind, selfUpdate.hasPrevious] = await invoke("update_kind");
+  } catch {
+    selfUpdate.kind = "manual";
+  }
+  $("#btn-open-previous").hidden = !selfUpdate.hasPrevious;
+  if (selfUpdate.kind !== "manual") $("#app-update-get").textContent = "Update now";
+}
+
+async function openUpdateDialog() {
+  const d = $("#update-dialog");
+  $("#update-go").hidden = true;
+  $("#update-notes").hidden = true;
+  $("#update-busy").hidden = true;
+  $("#update-close").disabled = false;
+  $("#update-status").textContent = "Checking for a new version…";
+  if (!d.open) d.showModal();
+  if (!selfUpdate.kind) await loadUpdateKind();
+  let u;
+  try {
+    u = await invoke("check_app_update");
+  } catch (e) {
+    $("#update-status").textContent = `Could not check: ${e}`;
+    return;
+  }
+  selfUpdate.page = u.page;
+  $("#update-notes").hidden = false;
+  if (!u.newer) {
+    $("#update-status").textContent = `You have the newest version, ${u.current}.`;
+    return;
+  }
+  if (selfUpdate.kind === "manual" || IS_ANDROID) {
+    $("#update-status").textContent = `FicShelf ${u.latest} is available (you have ${u.current}). Download it from the release page.`;
+    return;
+  }
+  const how = {
+    linux: "FicShelf will download it, ask for your password to install it (as for any system program), and start again. The version you have now is kept, for Open previous version.",
+    appimage: "FicShelf will download it, swap it in for this AppImage and start again. The version you have now is kept beside it.",
+    windows: "FicShelf will download it, close, and open the installer; go through it as usual. The version you have now is kept, for Open previous version.",
+  }[selfUpdate.kind];
+  $("#update-status").textContent = `FicShelf ${u.latest} is available (you have ${u.current}). ${how}`;
+  $("#update-go").hidden = false;
+}
+
+$("#update-go").addEventListener("click", async () => {
+  if (selfUpdate.running) return;
+  selfUpdate.running = true;
+  $("#update-go").hidden = true;
+  $("#update-close").disabled = true;
+  $("#update-busy").hidden = false;
+  busy($("#update-busy"), true, 0);
+  $("#update-status").textContent = "Downloading…";
+  try {
+    await invoke("install_update");
+    // FicShelf closes (and on Linux starts again) once this returns.
+    $("#update-status").textContent = "Done. Starting the new version…";
+  } catch (e) {
+    $("#update-status").textContent = `The update didn't go through: ${e}`;
+    logError("update", e);
+    $("#update-go").hidden = false;
+    $("#update-go").textContent = "Try again";
+  } finally {
+    selfUpdate.running = false;
+    $("#update-close").disabled = false;
+    $("#update-busy").hidden = true;
+  }
+});
+onEvent("update-progress", ({ payload }) => {
+  const { got, total, installing } = payload || {};
+  if (installing) {
+    $("#update-status").textContent =
+      selfUpdate.kind === "linux" ? "Installing… enter your password when asked." : "Installing…";
+    busy($("#update-busy"), true);
+    return;
+  }
+  const mb = (n) => (n / 1048576).toFixed(0);
+  $("#update-status").textContent = total ? `Downloading… ${mb(got)} of ${mb(total)} MB` : `Downloading… ${mb(got)} MB`;
+  if (total) busy($("#update-busy"), true, got / total);
+});
+$("#update-notes").addEventListener("click", () =>
+  invoke("open_link", { url: selfUpdate.page || "https://github.com/mrichman45/ficshelf/releases" }).catch(() => {}),
+);
+$("#update-close").addEventListener("click", () => $("#update-dialog").close());
+$("#btn-open-previous").addEventListener("click", async () => {
+  try {
+    await invoke("open_previous");
+    toast("Opening the previous version. Close this one if you only want that.");
+  } catch (e) {
+    toast(String(e), true);
+  }
+});
+
+// Started (or poked while open) from "Check for updates now".
+onEvent("update-requested", () => invoke("take_update_request").then((asked) => asked && openUpdateDialog()));
+loadUpdateKind().then(() =>
+  invoke("take_update_request")
+    .then((asked) => asked && openUpdateDialog())
+    .catch(() => {}),
+);
 $("#app-update-notes").addEventListener("click", () =>
   invoke("open_link", { url: $("#app-update").dataset.page }).catch((e) => toast(String(e), true)),
 );

@@ -21,6 +21,7 @@ mod epubfix;
 mod lookup_word;
 mod ao3meta;
 mod podcast;
+mod selfupdate;
 mod mobi;
 mod creds;
 mod db;
@@ -3122,6 +3123,29 @@ struct AppUpdate {
 #[tauri::command]
 async fn check_app_update(app: tauri::AppHandle) -> Result<AppUpdate, String> {
     let current = app.package_info().version.to_string();
+    let v = latest_release().await?;
+    let latest = v["tag_name"].as_str().unwrap_or("").trim_start_matches('v').to_string();
+    let page = v["html_url"].as_str().unwrap_or(RELEASES_PAGE).to_string();
+    let wanted = if cfg!(target_os = "android") {
+        Some("_android-arm64.apk")
+    } else if cfg!(target_os = "windows") {
+        Some("-setup.exe")
+    } else {
+        None // Linux: the release page, for the right package
+    };
+    let download = wanted.and_then(|suffix| release_asset(&v, suffix));
+    Ok(AppUpdate { newer: util::version_newer(&latest, &current), current, latest, page, download })
+}
+
+fn release_asset(v: &serde_json::Value, suffix: &str) -> Option<String> {
+    v["assets"].as_array()?.iter().find_map(|a| {
+        let name = a["name"].as_str()?;
+        name.ends_with(suffix).then(|| a["browser_download_url"].as_str().map(str::to_string))?
+    })
+}
+
+/// The newest FicShelf release, from GitHub.
+async fn latest_release() -> Result<serde_json::Value, String> {
     let client = reqwest::Client::builder()
         .user_agent(concat!("FicShelf/", env!("CARGO_PKG_VERSION"), " (update check)"))
         .timeout(std::time::Duration::from_secs(20))
@@ -3137,23 +3161,88 @@ async fn check_app_update(app: tauri::AppHandle) -> Result<AppUpdate, String> {
         return Err(format!("GitHub answered {}", resp.status()));
     }
     let text = resp.text().await.map_err(err)?;
-    let v: serde_json::Value = serde_json::from_str(&text).map_err(err)?;
+    serde_json::from_str(&text).map_err(err)
+}
+
+/// Set when FicShelf was started from "Check for updates now".
+static UPDATE_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// How this copy can update itself: "linux", "appimage", "windows", or
+/// "manual" (the release page). Plus whether a previous version was kept.
+#[tauri::command]
+fn update_kind(app: tauri::AppHandle) -> (String, bool) {
+    let k = selfupdate::kind();
+    let local = app.path().app_local_data_dir().unwrap_or_default();
+    (selfupdate::kind_name(&k).to_string(), selfupdate::previous_program(&k, &local).is_some())
+}
+
+/// Whether FicShelf was started (or poked) to check for updates; asking
+/// clears it.
+#[tauri::command]
+fn take_update_request() -> bool {
+    UPDATE_REQUESTED.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Download the newest release for this kind of install and install it,
+/// then restart FicShelf (on Windows the installer takes over).
+#[tauri::command]
+async fn install_update(app: tauri::AppHandle) -> Result<(), String> {
+    use std::io::Write;
+    use tauri::Emitter;
+    let k = selfupdate::kind();
+    let suffix = selfupdate::asset_suffix(&k).ok_or("this copy of FicShelf can't update itself; use the release page")?;
+    let v = latest_release().await?;
     let latest = v["tag_name"].as_str().unwrap_or("").trim_start_matches('v').to_string();
-    let page = v["html_url"].as_str().unwrap_or(RELEASES_PAGE).to_string();
-    let wanted = if cfg!(target_os = "android") {
-        Some("_android-arm64.apk")
-    } else if cfg!(target_os = "windows") {
-        Some("-setup.exe")
-    } else {
-        None // Linux: the release page, for the right package
-    };
-    let download = wanted.and_then(|suffix| {
-        v["assets"].as_array()?.iter().find_map(|a| {
-            let name = a["name"].as_str()?;
-            name.ends_with(suffix).then(|| a["browser_download_url"].as_str().map(str::to_string))?
-        })
-    });
-    Ok(AppUpdate { newer: util::version_newer(&latest, &current), current, latest, page, download })
+    let url = release_asset(&v, suffix).ok_or("the newest release has no file for this computer yet")?;
+    let name = url.rsplit('/').next().unwrap_or("update").to_string();
+    let dir = std::env::temp_dir().join(format!("ficshelf-update-{latest}"));
+    std::fs::create_dir_all(&dir).map_err(err)?;
+    let file = dir.join(&name);
+    let client = reqwest::Client::builder()
+        .user_agent(concat!("FicShelf/", env!("CARGO_PKG_VERSION"), " (update)"))
+        .connect_timeout(std::time::Duration::from_secs(20))
+        .build()
+        .map_err(err)?;
+    let mut resp = client.get(&url).send().await.map_err(|e| format!("could not download the update: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("GitHub answered {}", resp.status()));
+    }
+    let total = resp.content_length();
+    let mut out = std::fs::File::create(&file).map_err(err)?;
+    let mut got = 0u64;
+    let mut last = std::time::Instant::now();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("the download stopped: {e}"))? {
+        out.write_all(&chunk).map_err(err)?;
+        got += chunk.len() as u64;
+        if last.elapsed().as_millis() > 300 {
+            last = std::time::Instant::now();
+            app.emit("update-progress", serde_json::json!({ "got": got, "total": total })).ok();
+        }
+    }
+    out.flush().map_err(err)?;
+    drop(out);
+    app.emit("update-progress", serde_json::json!({ "got": got, "total": got, "installing": true })).ok();
+    let local = app.path().app_local_data_dir().map_err(err)?;
+    let k2 = k.clone();
+    tauri::async_runtime::spawn_blocking(move || selfupdate::install(&k2, &file, &local))
+        .await
+        .map_err(err)?
+        .map_err(chain)?;
+    if let Some(prog) = selfupdate::restart_program(&k) {
+        std::process::Command::new(prog).spawn().ok();
+    }
+    app.exit(0);
+    Ok(())
+}
+
+/// Start the version kept from before the last update.
+#[tauri::command]
+fn open_previous(app: tauri::AppHandle) -> Result<(), String> {
+    let k = selfupdate::kind();
+    let local = app.path().app_local_data_dir().map_err(err)?;
+    let prog = selfupdate::previous_program(&k, &local).ok_or("no previous version has been kept yet")?;
+    std::process::Command::new(prog).spawn().map_err(|e| format!("could not start it: {e}"))?;
+    Ok(())
 }
 
 /// Where problem reports are sent, set when the app is built (the
@@ -3346,11 +3435,36 @@ async fn backup_restore(app: tauri::AppHandle, src: String) -> Result<backup::Re
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    if std::env::args().any(|a| a == "--update") {
+        UPDATE_REQUESTED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    let builder = tauri::Builder::default();
+    // A second FicShelf (from the icon's menu, say) hands over to the one
+    // already open instead.
+    #[cfg(desktop)]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+        use tauri::Emitter;
+        if let Some(w) = app.get_webview_window("main") {
+            w.unminimize().ok();
+            w.show().ok();
+            w.set_focus().ok();
+        }
+        if args.iter().any(|a| a == "--update") {
+            UPDATE_REQUESTED.store(true, std::sync::atomic::Ordering::Relaxed);
+            app.emit("update-requested", ()).ok();
+        }
+    }));
+    builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_fs::init())
         .setup(|app| {
+            #[cfg(target_os = "windows")]
+            if let Ok(local) = app.path().app_local_data_dir() {
+                if let Err(e) = selfupdate::set_jump_list(&local) {
+                    eprintln!("jump list: {e}");
+                }
+            }
             let data_dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&data_dir)?;
             let conn = db::open(&data_dir.join("library.sqlite3"))?;
@@ -3447,6 +3561,10 @@ pub fn run() {
             scan_comic_shapes,
             set_webtoon,
             open_site_window,
+            update_kind,
+            take_update_request,
+            install_update,
+            open_previous,
             save_export,
             podcast_search,
             podcast_subscribe,
