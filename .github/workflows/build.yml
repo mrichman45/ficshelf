@@ -28,7 +28,7 @@ jobs:
     name: Tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - name: Run tests
         working-directory: src-tauri/tests-pure
@@ -52,7 +52,7 @@ jobs:
     runs-on: ${{ matrix.os }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       # Tauri on Linux needs WebKitGTK and friends. 22.04 is used rather than a
       # newer image because binaries built against an older glibc run on newer
@@ -75,7 +75,7 @@ jobs:
           workspaces: "src-tauri -> target"
           key: ${{ matrix.label }}
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: 22
 
@@ -128,7 +128,7 @@ jobs:
           tar czf "out/FicShelf_${version}_linux-arch-cachyos.tar.gz" \
             install-local.sh src-tauri/icons src-tauri/target/release/ficshelf
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: FicShelf-${{ matrix.label }}
           if-no-files-found: error
@@ -141,9 +141,9 @@ jobs:
       NDK_VERSION: 27.2.12479018
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: 17
@@ -165,7 +165,7 @@ jobs:
           workspaces: "src-tauri -> target"
           key: Android
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: 22
 
@@ -221,7 +221,7 @@ jobs:
           "$tools/apksigner" verify "out/FicShelf_${version}_android-arm64.apk"
           rm -f "$RUNNER_TEMP/release.jks"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: FicShelf-Android
           if-no-files-found: error
@@ -238,9 +238,9 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           path: dist
 
