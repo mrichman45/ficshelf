@@ -395,6 +395,38 @@ pub fn cbz_cover(path: &Path) -> Result<Option<(Vec<u8>, String)>> {
 }
 
 /// How many pages a comic has, without reading any of them.
+/// Whether a comic is a webtoon: its pages are long vertical strips. Three
+/// pages from the middle are measured (covers and credits are often a
+/// different shape); two of them taller than 2.2 times their width decide it.
+pub fn is_webtoon(path: &Path) -> Result<bool> {
+    let pages = cbz_pages(path)?;
+    if pages.is_empty() {
+        return Ok(false);
+    }
+    let mid = pages.len() / 2;
+    let picks: Vec<&String> = [mid.saturating_sub(1), mid, (mid + 1).min(pages.len() - 1)]
+        .into_iter()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .map(|i| &pages[i])
+        .collect();
+    let mut tall = 0;
+    for name in &picks {
+        let Ok((bytes, _)) = cbz_page(path, name) else { continue };
+        let Ok((w, h)) = image::ImageReader::new(std::io::Cursor::new(&bytes))
+            .with_guessed_format()
+            .map_err(anyhow::Error::from)
+            .and_then(|r| r.into_dimensions().map_err(anyhow::Error::from))
+        else {
+            continue;
+        };
+        if w > 0 && f64::from(h) / f64::from(w) > 2.2 {
+            tall += 1;
+        }
+    }
+    Ok(tall >= 2.min(picks.len()))
+}
+
 pub fn cbz_page_count(path: &Path) -> Result<usize> {
     Ok(cbz_pages(path)?.len())
 }

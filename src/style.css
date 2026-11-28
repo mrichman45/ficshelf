@@ -1373,7 +1373,11 @@ input.narrow { width: 5em; display: inline-block; }
 #cbz-strip[hidden] { display: none; }
 .strip-page { min-height: 70vh; display: flex; justify-content: center; }
 .strip-page.ready { min-height: 0; }
-.strip-page img { display: block; width: 100%; max-width: 900px; height: auto; }
+.strip-page img { display: block; width: var(--strip-w, 100%); max-width: var(--strip-max, 900px); height: auto; }
+.strip-page + .strip-page { margin-top: var(--strip-gap, 0px); }
+.strip-end { padding: 48px 16px 30vh; text-align: center; color: #ddd; }
+.strip-end strong { display: block; font-size: 18px; margin: 6px 0 14px; color: #fff; }
+.strip-end button { margin: 4px; }
 
 #reader-dim {
   position: absolute;
@@ -1517,3 +1521,8 @@ input.narrow { width: 5em; display: inline-block; }
 #ocr-box { position: absolute; border: 2px solid var(--accent); background: rgba(255, 196, 0, 0.15); border-radius: 4px; }
 #ocr-box[hidden] { display: none; }
 #ocr-text { width: 100%; box-sizing: border-box; font: inherit; margin: 6px 0; }
+
+.sites-head { margin: 18px 0 4px; }
+.sites-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; margin: 8px 0 16px; }
+.sites-list button { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; text-align: left; padding: 10px 12px; }
+.sites-list button span { font-size: 12px; opacity: 0.7; }

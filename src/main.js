@@ -252,7 +252,7 @@ const state = {
   sort: "added",
   // Kept between visits: Android may restart the page when the app has
   // been in the background, which used to drop her back to All books.
-  libView: pref("libView", "all") === "series" ? "series" : "all", // "all" or "series"
+  libView: ["series", "webtoons"].includes(pref("libView", "all")) ? pref("libView", "all") : "all", // "all", "series" or "webtoons"
   openSeries: pref("openSeries", "") || null, // the group key being looked at in the Series view
   shelf: pref("shelf", "") || null, // a pinned tag shown as its own tab
   reader: null, // { book, kind, cleanup, next, prev }
@@ -554,6 +554,7 @@ const STATUS_GROUP = { unread: "Unread", reading: "Reading", finished: "Finished
 /// What the Series tab groups by: series (the usual), author, fandom, tag,
 /// status, AO3 rating or folder.
 function groupBy() {
+  if (state.libView === "webtoons") return "series";
   return pref("groupBy", "series");
 }
 
@@ -847,12 +848,15 @@ function renderShelf() {
   $("#library-empty").hidden = state.books.length > 0;
   if (state.shelf && !pinnedShelves().includes(state.shelf)) state.shelf = null;
   const onShelf = (b) => !state.shelf || (b.tags || []).some((t) => t.toLowerCase() === state.shelf.toLowerCase());
-  const visible = state.books.filter((b) => matchesFilter(b) && onShelf(b) && !isHidden(b));
+  const visible = state.books.filter(
+    (b) => matchesFilter(b) && onShelf(b) && !isHidden(b) && (state.libView !== "webtoons" || isWebtoon(b)),
+  );
   if (state.reversed) visible.reverse();
   renderContinue(visible.length);
 
   const head = $("#series-head");
-  head.hidden = !(state.libView === "series" && state.openSeries);
+  const grouped = state.libView === "series" || state.libView === "webtoons";
+  head.hidden = !(grouped && state.openSeries);
   $("#group-by").hidden = state.libView !== "series";
   const bySeries = groupBy() === "series";
   $("#btn-series-rename").hidden = !bySeries;
@@ -889,6 +893,16 @@ function renderShelf() {
     return;
   }
   for (const [name, books] of all) shelf.appendChild(seriesCard(name, books));
+  if (state.libView === "webtoons" && !all.length) {
+    shelf.innerHTML = "<p class='muted'>No webtoons yet. Comics whose pages are long vertical strips appear here; so does any comic you switch to Long strip.</p>";
+  }
+}
+
+/// A webtoon: measured as one (tall strip pages), or set to Long strip.
+function isWebtoon(book) {
+  if (book.format !== "cbz") return false;
+  const mode = pref(`mode.${book.id}`, "");
+  return mode === "strip" || (mode !== "pages" && book.webtoon);
 }
 
 // ------------------------------------------------- hiding and your order
@@ -1284,7 +1298,7 @@ $("#edit-form").addEventListener("submit", async (e) => {
   }
   $("#edit-dialog").close();
   // If the book moved to another series, follow it there.
-  if (state.openSeries && state.libView === "series") {
+  if (state.openSeries && (state.libView === "series" || state.libView === "webtoons")) {
     const moved = $("#edit-series").value.trim();
     if (moved) state.openSeries = moved;
   }
@@ -3435,6 +3449,17 @@ loadTracking().then(renderTrackerAccounts);
     total += n;
     await new Promise((r) => setTimeout(r, 200));
   }
+  for (;;) {
+    let n = 0;
+    try {
+      n = await invoke("scan_comic_shapes");
+    } catch {
+      break;
+    }
+    if (!n) break;
+    total += n;
+    await new Promise((r) => setTimeout(r, 200));
+  }
   if (total) refreshLibrary();
 })();
 
@@ -3442,7 +3467,40 @@ loadTracking().then(renderTrackerAccounts);
 
 const opds = { server: null, stack: [], feed: null };
 
+// Official places to read webtoons and manga online. FicShelf only opens
+// them; it does not download or store anything from them.
+const WEBTOON_SITES = [
+  ["WEBTOON", "https://www.webtoons.com/", "Webtoons, free episodes"],
+  ["Tapas", "https://tapas.io/", "Webtoons and novels"],
+  ["MANGA Plus", "https://mangaplus.shueisha.co.jp/", "Shueisha's manga, free"],
+  ["LINEマンガ", "https://manga.line.me/", "Manga and webtoons (Japan)"],
+  ["ピッコマ", "https://piccoma.com/web/", "Manga and webtoons (Japan)"],
+];
+
+function renderSites() {
+  const box = $("#sites-list");
+  if (box.childElementCount) return;
+  for (const [name, url, about] of WEBTOON_SITES) {
+    const b = document.createElement("button");
+    const n = document.createElement("strong");
+    n.textContent = name;
+    const a = document.createElement("span");
+    a.textContent = about;
+    b.append(n, a);
+    b.addEventListener("click", async () => {
+      if (IS_ANDROID) return invoke("open_link", { url }).catch((e) => toast(String(e), true));
+      try {
+        await invoke("open_site_window", { url, title: name });
+      } catch {
+        invoke("open_link", { url }).catch((e) => toast(String(e), true));
+      }
+    });
+    box.appendChild(b);
+  }
+}
+
 async function renderServers() {
+  renderSites();
   let list = [];
   try {
     list = await invoke("opds_servers");
@@ -5881,6 +5939,7 @@ function comicDirection(book, hint) {
 async function comicMode(book, pages) {
   const chosen = pref(`mode.${book.id}`, "");
   if (chosen === "strip" || chosen === "pages") return chosen;
+  if (book.webtoon) return "strip";
   try {
     const probe = pages.slice(0, 3);
     const sizes = await Promise.all(
@@ -5952,6 +6011,48 @@ async function paintPageBg(el, src) {
   }
 }
 
+/// The next episode after this one: the next comic in the same series.
+function nextEpisode(book) {
+  const series = groupOf(book);
+  if (series === OTHER) return null;
+  const eps = state.books.filter((b) => groupOf(b) === series && b.format === "cbz" && !b.missing).sort(seriesOrder);
+  const i = eps.findIndex((b) => b.id === book.id);
+  return i >= 0 ? eps[i + 1] || null : null;
+}
+
+/// Strip width and the gap between pages, from the comic settings.
+function applyStripLook() {
+  const strip = $("#cbz-strip");
+  const w = pref("stripWidth", "auto");
+  strip.style.setProperty("--strip-w", w === "auto" ? "100%" : `${w}%`);
+  strip.style.setProperty("--strip-max", w === "auto" ? "900px" : "none");
+  strip.style.setProperty("--strip-gap", `${Number(pref("stripGap", "0")) || 0}px`);
+}
+
+function syncStripSettings() {
+  const w = pref("stripWidth", "auto");
+  const gap = pref("stripGap", "0");
+  document.querySelectorAll("#strip-width button").forEach((b) => b.classList.toggle("active", b.dataset.w === w));
+  document.querySelectorAll("#strip-gap button").forEach((b) => b.classList.toggle("active", b.dataset.gap === gap));
+  $("#strip-runon").checked = pref("runOn", "1") === "1";
+  $("#strip-settings").hidden = !state.reader?.strip;
+}
+document.querySelectorAll("#strip-width button").forEach((b) =>
+  b.addEventListener("click", () => {
+    setPref("stripWidth", b.dataset.w);
+    syncStripSettings();
+    state.reader?.restripe?.();
+  }),
+);
+document.querySelectorAll("#strip-gap button").forEach((b) =>
+  b.addEventListener("click", () => {
+    setPref("stripGap", b.dataset.gap);
+    syncStripSettings();
+    state.reader?.restripe?.();
+  }),
+);
+$("#strip-runon").addEventListener("change", (e) => setPref("runOn", e.target.checked ? "1" : "0"));
+
 /// A comic as one long strip, top to bottom, the way webtoons are read.
 /// Pages load as they come near and are let go again far away, so a
 /// 300-page strip stays light.
@@ -5970,6 +6071,48 @@ async function openStrip(book, pages) {
   });
   const loaded = new Map();
   let alive = true;
+  applyStripLook();
+
+  // The end of the episode, and the next one in the series.
+  const nextEp = nextEpisode(book);
+  const end = document.createElement("div");
+  end.className = "strip-end";
+  const endTitle = document.createElement("strong");
+  endTitle.textContent = nextEp ? `Next: ${nextEp.title}` : "That's the last episode in your library.";
+  end.append(document.createTextNode(`End of ${book.title}`), endTitle);
+  if (nextEp) {
+    const go = document.createElement("button");
+    go.className = "primary";
+    go.textContent = "Read the next episode";
+    go.addEventListener("click", () => goNextEpisode());
+    end.appendChild(go);
+  }
+  const back = document.createElement("button");
+  back.textContent = "Back to the library";
+  back.addEventListener("click", () => $("#reader-back")?.click());
+  end.appendChild(back);
+  strip.appendChild(end);
+  let runOnTimer = 0;
+  const goNextEpisode = async () => {
+    if (!alive || !nextEp) return;
+    clearTimeout(runOnTimer);
+    await invoke("save_position", { id: book.id, position: String(pages.length - 1) }).catch(() => {});
+    const id = nextEp.id;
+    closeReader();
+    await openBook(id);
+    toast(nextEp.title);
+  };
+  // Scrolling right to the end carries on into the next episode.
+  const endWatch = new IntersectionObserver(
+    ([e]) => {
+      clearTimeout(runOnTimer);
+      if (e.isIntersecting && e.intersectionRatio > 0.6 && nextEp && pref("runOn", "1") === "1") {
+        runOnTimer = setTimeout(goNextEpisode, 900);
+      }
+    },
+    { root: strip, threshold: [0, 0.6, 1] },
+  );
+  endWatch.observe(end);
 
   const load = async (i) => {
     if (!alive || loaded.has(i) || i < 0 || i >= pages.length) return;
@@ -6083,8 +6226,11 @@ async function openStrip(book, pages) {
     setDirection: () => {},
     relayout: () => {},
     repaintBg: () => paintPageBg(strip, loaded.get(current)?.src),
+    restripe: () => applyStripLook(),
     cleanup: () => {
       alive = false;
+      endWatch.disconnect();
+      clearTimeout(runOnTimer);
       strip.style.background = "";
       near.disconnect();
       clearTimeout(saveTimer);
@@ -6463,6 +6609,7 @@ function syncComicSheet() {
   });
   const layout = pref("comicLayout", "auto");
   $("#comic-pagebg").checked = pref("pageBg", "1") === "1";
+  syncStripSettings();
   document.querySelectorAll("#comic-layout button").forEach((b) =>
     b.classList.toggle("active", b.dataset.layout === layout),
   );
@@ -6474,6 +6621,7 @@ function syncComicSheet() {
     const want = b.dataset.mode;
     if ((want === "strip") === Boolean(r.strip)) return;
     setPref(`mode.${r.book.id}`, want);
+    invoke("set_webtoon", { id: r.book.id, webtoon: want === "strip" }).catch(() => {});
     $("#comic-sheet").close();
     // Reopen at the same page in the other mode.
     const id = r.book.id;

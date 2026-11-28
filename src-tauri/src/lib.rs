@@ -220,7 +220,73 @@ fn import_one(conn: &rusqlite::Connection, path: &Path, folder: Option<&str>) ->
         let m = ao3meta::from_epub(path);
         db::set_meta(conn, id, m.rating.as_deref(), &m.fandoms).ok();
     }
+    if format == "cbz" {
+        db::set_webtoon(conn, id, archive::is_webtoon(path).ok()).ok();
+    }
     db::get_book(conn, id)?.ok_or_else(|| anyhow::anyhow!("the book vanished after import"))
+}
+
+/// Measure comics added before FicShelf looked for webtoons, a batch at a
+/// time. Returns how many were looked at (0 = done).
+#[tauri::command]
+async fn scan_comic_shapes(state: State<'_, AppState>) -> Result<usize, String> {
+    let todo = {
+        let conn = state.conn.lock().map_err(err)?;
+        db::shape_unscanned(&conn, 20).map_err(chain)?
+    };
+    if todo.is_empty() {
+        return Ok(0);
+    }
+    let found: Vec<(i64, Option<bool>)> = tauri::async_runtime::spawn_blocking(move || {
+        todo.into_iter().map(|(id, path)| (id, archive::is_webtoon(Path::new(&path)).ok())).collect()
+    })
+    .await
+    .map_err(err)?;
+    let conn = state.conn.lock().map_err(err)?;
+    for (id, w) in &found {
+        db::set_webtoon(&conn, *id, *w).ok();
+    }
+    Ok(found.len())
+}
+
+/// Mark a comic as a webtoon or not, by hand (from its reading mode).
+#[tauri::command]
+fn set_webtoon(state: State<'_, AppState>, id: i64, webtoon: bool) -> Result<(), String> {
+    let conn = state.conn.lock().map_err(err)?;
+    db::set_webtoon(&conn, id, Some(webtoon)).map_err(chain)
+}
+
+/// Open an official webtoon or manga site in a FicShelf window (computers).
+/// The page is the site's own: FicShelf saves nothing from it, and the
+/// window has no access to FicShelf's commands.
+#[tauri::command]
+async fn open_site_window(app: tauri::AppHandle, url: String, title: String) -> Result<(), String> {
+    let parsed = tauri::Url::parse(&url).map_err(err)?;
+    if parsed.scheme() != "https" {
+        return Err("only https sites".into());
+    }
+    #[cfg(desktop)]
+    {
+        use tauri::{WebviewUrl, WebviewWindowBuilder};
+        let label = format!("site-{}", parsed.host_str().unwrap_or("site").replace('.', "-"));
+        if let Some(w) = app.get_webview_window(&label) {
+            w.show().ok();
+            w.set_focus().ok();
+            return Ok(());
+        }
+        WebviewWindowBuilder::new(&app, label, WebviewUrl::External(parsed))
+            .title(title)
+            .inner_size(520.0, 900.0)
+            .min_inner_size(360.0, 480.0)
+            .build()
+            .map_err(err)?;
+        Ok(())
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (app, title);
+        Err("open it in the browser".into())
+    }
 }
 
 /// Read AO3's rating and fandoms from books added before FicShelf looked
@@ -3146,6 +3212,9 @@ pub fn run() {
             tts_stop,
             define,
             scan_book_meta,
+            scan_comic_shapes,
+            set_webtoon,
+            open_site_window,
             save_export,
             list_fonts,
             add_font,

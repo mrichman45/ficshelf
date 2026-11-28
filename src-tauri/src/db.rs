@@ -49,6 +49,8 @@ pub struct Book {
     pub ao3_rating: Option<String>,
     /// AO3's fandoms, for AO3 works.
     pub fandoms: Vec<String>,
+    /// A comic whose pages are long vertical strips.
+    pub webtoon: bool,
 }
 
 /// A highlight in a book, with an optional note. `cfi` is the EPUB location
@@ -122,6 +124,9 @@ fn add_columns(conn: &Connection) -> Result<()> {
         ("ao3_rating", "TEXT"),
         ("fandoms", "TEXT"),
         ("meta_scanned", "INTEGER"),
+        // Comics: 1 when the pages are long vertical strips (webtoons).
+        ("webtoon", "INTEGER"),
+        ("shape_scanned", "INTEGER"),
     ])?;
     add_columns_to(conn, "annotations", &[("uid", "TEXT"), ("updated_at", "INTEGER")])?;
     conn.execute_batch(
@@ -616,7 +621,7 @@ const BOOK_COLUMNS: &str = "id, path, format, title, author, cover IS NOT NULL,
      added_at, last_opened_at, position, ao3_work_id, chapters_seen,
      chapters_total, complete, last_checked_at, has_update,
      series, series_index, folder, edited, drm, tags, rating, status,
-     ao3_rating, fandoms";
+     ao3_rating, fandoms, webtoon";
 
 fn row_to_book(r: &rusqlite::Row<'_>) -> rusqlite::Result<Book> {
     let path: String = r.get(1)?;
@@ -648,7 +653,23 @@ fn row_to_book(r: &rusqlite::Row<'_>) -> rusqlite::Result<Book> {
         status: r.get(22)?,
         ao3_rating: r.get(23)?,
         fandoms: split_tags(r.get::<_, Option<String>>(24)?.as_deref()),
+        webtoon: r.get::<_, Option<i64>>(25)?.unwrap_or(0) == 1,
     })
+}
+
+/// Comics not yet measured for being webtoons.
+pub fn shape_unscanned(conn: &Connection, limit: usize) -> Result<Vec<(i64, String)>> {
+    let mut st = conn.prepare("SELECT id, path FROM books WHERE shape_scanned IS NULL AND format = 'cbz' LIMIT ?1")?;
+    let rows = st.query_map(params![limit as i64], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub fn set_webtoon(conn: &Connection, id: i64, webtoon: Option<bool>) -> Result<()> {
+    conn.execute(
+        "UPDATE books SET webtoon = ?2, shape_scanned = 1 WHERE id = ?1",
+        params![id, webtoon.map(i64::from)],
+    )?;
+    Ok(())
 }
 
 /// Books not yet looked at for AO3's rating and fandoms.

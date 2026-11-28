@@ -47,6 +47,7 @@
           <div class="tabs" role="tablist">
             <button data-libview="all" class="active" role="tab">All books</button>
             <button data-libview="series" role="tab">Series</button>
+            <button data-libview="webtoons" role="tab">Webtoons</button>
             <span id="shelf-tabs" class="shelf-tabs"></span>
           </div>
           <input id="filter" type="search" placeholder="Filter… (try tag:comfort or rating:>=4)" />
@@ -334,6 +335,13 @@
             else that offers an OPDS catalogue.
           </p>
           <div id="servers-list" class="servers-list"></div>
+          <h3 class="sites-head">Webtoon and manga sites</h3>
+          <p class="muted small">
+            Read on the official sites, with your own account there. On a
+            computer they open in a FicShelf window; on a phone, in your browser.
+            FicShelf doesn't download from them.
+          </p>
+          <div id="sites-list" class="sites-list"></div>
           <details class="server-add" id="server-add">
             <summary>Add a server</summary>
             <form id="server-form">
@@ -1054,6 +1062,23 @@
       <div class="tabs" role="radiogroup" id="comic-mode">
         <button data-mode="pages" role="radio">Pages</button>
         <button data-mode="strip" role="radio">Long strip (webtoon)</button>
+      </div>
+      <div id="strip-settings">
+        <p class="muted small sheet-label">Long strip width (all webtoons)</p>
+        <div class="tabs" role="radiogroup" id="strip-width">
+          <button data-w="auto" role="radio">Auto</button>
+          <button data-w="50" role="radio">Narrow</button>
+          <button data-w="70" role="radio">Medium</button>
+          <button data-w="85" role="radio">Wide</button>
+          <button data-w="100" role="radio">Full</button>
+        </div>
+        <p class="muted small sheet-label">Gap between pages</p>
+        <div class="tabs" role="radiogroup" id="strip-gap">
+          <button data-gap="0" role="radio">None</button>
+          <button data-gap="8" role="radio">Small</button>
+          <button data-gap="32" role="radio">Large</button>
+        </div>
+        <label class="check"><input id="strip-runon" type="checkbox" /> At the end of an episode, go on to the next one in the series</label>
       </div>
       <p class="muted small sheet-label">Pages (all comics)</p>
       <div class="tabs" role="radiogroup" id="comic-layout">

@@ -2,6 +2,15 @@
 
 Each release's section here is shown at the top of its page on GitHub.
 
+## 2.2.0
+
+A proper webtoon reader.
+
+- **Webtoons tab** in the Library: every comic whose pages are long vertical strips (FicShelf measures them, in the background for comics already in the library), and any comic you switch to Long strip, grouped by series.
+- **Episodes run on**: scroll to the end of an episode and FicShelf carries straight on into the next one in the series (or tap Read the next episode). Turn it off in the comic settings.
+- **Strip width and gaps** (comic settings, in Long strip): Auto, Narrow, Medium, Wide or Full width, and no, small or large gaps between pages.
+- **Webtoon and manga sites** (Servers): WEBTOON, Tapas, MANGA Plus, LINEマンガ and ピッコマ, to read on the official sites with your own account. On a computer they open in their own window; on a phone, in your browser.
+
 ## 2.1.0
 
 Ideas from Komikku.
