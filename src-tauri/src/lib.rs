@@ -22,6 +22,7 @@ mod lookup_word;
 mod ao3meta;
 mod podcast;
 mod selfupdate;
+mod links;
 mod mobi;
 mod creds;
 mod db;
@@ -220,7 +221,7 @@ fn import_one(conn: &rusqlite::Connection, path: &Path, folder: Option<&str>) ->
     let id = db::upsert_book(conn, &new)?;
     if format == "epub" && drm.is_none() {
         let m = ao3meta::from_epub(path);
-        db::set_meta(conn, id, m.rating.as_deref(), &m.fandoms).ok();
+        db::set_meta(conn, id, &m).ok();
     }
     if format == "cbz" {
         db::set_webtoon(conn, id, archive::is_webtoon(path).ok()).ok();
@@ -309,7 +310,7 @@ async fn scan_book_meta(state: State<'_, AppState>) -> Result<usize, String> {
     .map_err(err)?;
     let conn = state.conn.lock().map_err(err)?;
     for (id, m) in &found {
-        db::set_meta(&conn, *id, m.rating.as_deref(), &m.fandoms).ok();
+        db::set_meta(&conn, *id, m).ok();
     }
     Ok(found.len())
 }
@@ -1990,6 +1991,58 @@ fn remove_font(app: tauri::AppHandle, file: String) -> Result<(), String> {
     std::fs::remove_file(fonts_dir(&app)?.join(&file)).map_err(err)
 }
 
+// --------------------------------------------------------- story links
+
+#[tauri::command]
+fn links_list(state: State<'_, AppState>) -> Result<Vec<db::StoryLink>, String> {
+    let conn = state.conn.lock().map_err(err)?;
+    Ok(db::story_links(&conn).map_err(chain)?.into_iter().filter(|l| !l.removed).collect())
+}
+
+/// Keep a story by its link. Nothing is fetched: the title comes from the
+/// link, and she can change it.
+#[tauri::command]
+fn link_add(state: State<'_, AppState>, url: String) -> Result<db::StoryLink, String> {
+    let p = links::parse(&url).ok_or("paste the story's whole address, starting with https://")?;
+    let conn = state.conn.lock().map_err(err)?;
+    let id = db::add_story_link(&conn, &p).map_err(chain)?;
+    db::story_link(&conn, id).map_err(chain)?.ok_or_else(|| "the link vanished".into())
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn link_update(
+    state: State<'_, AppState>,
+    id: i64,
+    title: String,
+    author: Option<String>,
+    status: String,
+    chapter: Option<i64>,
+    tags: Vec<String>,
+    notes: Option<String>,
+) -> Result<(), String> {
+    let conn = state.conn.lock().map_err(err)?;
+    let title = Some(title.trim().to_string()).filter(|t| !t.is_empty()).unwrap_or_else(|| "Untitled".into());
+    let author = author.map(|a| a.trim().to_string()).filter(|a| !a.is_empty());
+    let notes = notes.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+    db::update_story_link(&conn, id, &title, author.as_deref(), &status, chapter.filter(|c| *c > 0), &tags, notes.as_deref())
+        .map_err(chain)
+}
+
+#[tauri::command]
+fn link_remove(state: State<'_, AppState>, id: i64) -> Result<(), String> {
+    let conn = state.conn.lock().map_err(err)?;
+    db::remove_story_link(&conn, id).map_err(chain)
+}
+
+/// The address to open for a link (at her chapter on FanFiction.net).
+#[tauri::command]
+fn link_open_url(state: State<'_, AppState>, id: i64) -> Result<String, String> {
+    let conn = state.conn.lock().map_err(err)?;
+    let l = db::story_link(&conn, id).map_err(chain)?.ok_or("that link is gone")?;
+    Ok(links::open_url(&l.url, l.chapter))
+}
+
 // ------------------------------------------------------------- podcasts
 
 #[tauri::command]
@@ -3566,6 +3619,11 @@ pub fn run() {
             install_update,
             open_previous,
             save_export,
+            links_list,
+            link_add,
+            link_update,
+            link_remove,
+            link_open_url,
             podcast_search,
             podcast_subscribe,
             podcast_list,

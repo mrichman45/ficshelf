@@ -17,3 +17,5 @@ pub mod audiometa;
 pub mod cooldown;
 #[path = "../../src/mobi.rs"]
 pub mod mobi;
+#[path = "../../src/links.rs"]
+pub mod links;

@@ -2,6 +2,14 @@
 
 Each release's section here is shown at the top of its page on GitHub.
 
+## 2.4.0
+
+FanFiction.net and Wattpad, the honest way: FicShelf doesn't download from either (FanFiction.net sits behind a bot check, and Wattpad only allows reading in a browser or its app), but it keeps track of them.
+
+- **Links** (a new Library tab): paste a FanFiction.net, Wattpad or any other story's address to keep it, with your status (to read, reading, finished, on hold, dropped), the chapter you're on, tags and notes. **Open** takes you to the story (on FanFiction.net, at your chapter); on a computer it opens in a FicShelf window. Nothing is fetched from the site: the title comes from the link, and you can change it. Links sync between your devices like everything else.
+- **FanFiction.net and Wattpad** are on the Sites list (Servers screen).
+- **EPUBs of FanFiction.net and Wattpad stories you already have** (saved with FanFicFare and similar tools) now show their fandom (FanFiction.net's "category"), rating and whether the story is complete, in the book's menu, and group by fandom and rating in the Series tab. **Open on FanFiction.net / Wattpad / AO3** in the book's menu takes you to the story's page. Books already in your library are looked at again in the background.
+
 ## 2.3.4
 
 - The Library resizes smoothly: covers grow and shrink with the window instead of jumping to phone size below 720 pixels, the Continue reading row matches the grid, and long titles stop at two lines so cards line up.

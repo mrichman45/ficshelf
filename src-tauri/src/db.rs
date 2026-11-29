@@ -51,6 +51,10 @@ pub struct Book {
     pub fandoms: Vec<String>,
     /// A comic whose pages are long vertical strips.
     pub webtoon: bool,
+    /// The story's address on its site.
+    pub source_url: Option<String>,
+    /// "Complete" or "In progress", as the site said.
+    pub story_status: Option<String>,
 }
 
 /// A highlight in a book, with an optional note. `cfi` is the EPUB location
@@ -127,6 +131,10 @@ fn add_columns(conn: &Connection) -> Result<()> {
         // Comics: 1 when the pages are long vertical strips (webtoons).
         ("webtoon", "INTEGER"),
         ("shape_scanned", "INTEGER"),
+        // A story's address on its site (FanFiction.net, Wattpad, AO3) and
+        // whether the site called it complete.
+        ("source_url", "TEXT"),
+        ("story_status", "TEXT"),
     ])?;
     add_columns_to(conn, "annotations", &[("uid", "TEXT"), ("updated_at", "INTEGER")])?;
     conn.execute_batch(
@@ -193,6 +201,23 @@ fn add_columns(conn: &Connection) -> Result<()> {
             -- When her place or played mark last changed (for sync).
             state_at    INTEGER,
             UNIQUE (podcast_id, guid)
+        );
+        -- Story links: stories on sites FicShelf can't download from
+        -- (FanFiction.net, Wattpad…). Removed ones are kept (removed = 1)
+        -- so the removal reaches her other devices.
+        CREATE TABLE IF NOT EXISTS story_links (
+            id         INTEGER PRIMARY KEY,
+            url        TEXT NOT NULL UNIQUE,
+            site       TEXT NOT NULL,
+            title      TEXT NOT NULL,
+            author     TEXT,
+            status     TEXT NOT NULL DEFAULT 'to-read',
+            chapter    INTEGER,
+            tags       TEXT,
+            notes      TEXT,
+            added_at   INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            removed    INTEGER NOT NULL DEFAULT 0
         );
         -- Shows she unfollowed, so the unfollow reaches her other devices.
         CREATE TABLE IF NOT EXISTS podcasts_gone (
@@ -335,6 +360,113 @@ pub fn finished_at(conn: &Connection) -> Result<Vec<i64>> {
     let mut st = conn.prepare("SELECT COALESCE(marks_at, last_opened_at, 0) FROM books WHERE status = 'finished'")?;
     let rows = st.query_map([], |r| r.get::<_, i64>(0))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+// --------------------------------------------------------- story links
+
+#[derive(serde::Serialize, Clone)]
+pub struct StoryLink {
+    pub id: i64,
+    pub url: String,
+    pub site: String,
+    pub title: String,
+    pub author: Option<String>,
+    pub status: String,
+    pub chapter: Option<i64>,
+    pub tags: Vec<String>,
+    pub notes: Option<String>,
+    pub added_at: i64,
+    pub updated_at: i64,
+    pub removed: bool,
+}
+
+fn link_row(r: &rusqlite::Row) -> rusqlite::Result<StoryLink> {
+    Ok(StoryLink {
+        id: r.get(0)?,
+        url: r.get(1)?,
+        site: r.get(2)?,
+        title: r.get(3)?,
+        author: r.get(4)?,
+        status: r.get(5)?,
+        chapter: r.get(6)?,
+        tags: split_tags(r.get::<_, Option<String>>(7)?.as_deref()),
+        notes: r.get(8)?,
+        added_at: r.get(9)?,
+        updated_at: r.get(10)?,
+        removed: r.get::<_, i64>(11)? != 0,
+    })
+}
+
+/// Tags as stored: one per line, or nothing.
+fn tags_text(tags: &[String]) -> Option<String> {
+    let t = tidy_tags(tags);
+    (!t.is_empty()).then(|| t.join("\n"))
+}
+
+const LINK_COLS: &str = "id, url, site, title, author, status, chapter, tags, notes, added_at, updated_at, removed";
+
+/// Every link, removed ones too (for sync); the app shows the others.
+pub fn story_links(conn: &Connection) -> Result<Vec<StoryLink>> {
+    let mut st = conn.prepare(&format!("SELECT {LINK_COLS} FROM story_links ORDER BY added_at DESC"))?;
+    let rows = st.query_map([], link_row)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub fn story_link(conn: &Connection, id: i64) -> Result<Option<StoryLink>> {
+    Ok(conn
+        .query_row(&format!("SELECT {LINK_COLS} FROM story_links WHERE id = ?1"), params![id], link_row)
+        .optional()?)
+}
+
+/// Add a link (or bring back one removed before); returns its id.
+pub fn add_story_link(conn: &Connection, p: &crate::links::Parsed) -> Result<i64> {
+    let t = now();
+    conn.execute(
+        "INSERT INTO story_links(url, site, title, chapter, added_at, updated_at) VALUES(?1, ?2, ?3, ?4, ?5, ?5)
+         ON CONFLICT(url) DO UPDATE SET removed = 0, updated_at = ?5,
+           chapter = COALESCE(excluded.chapter, story_links.chapter)",
+        params![p.url, p.site, p.title, p.chapter, t],
+    )?;
+    Ok(conn.query_row("SELECT id FROM story_links WHERE url = ?1", params![p.url], |r| r.get(0))?)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn update_story_link(
+    conn: &Connection,
+    id: i64,
+    title: &str,
+    author: Option<&str>,
+    status: &str,
+    chapter: Option<i64>,
+    tags: &[String],
+    notes: Option<&str>,
+) -> Result<()> {
+    conn.execute(
+        "UPDATE story_links SET title = ?2, author = ?3, status = ?4, chapter = ?5, tags = ?6, notes = ?7, updated_at = ?8
+         WHERE id = ?1",
+        params![id, title, author, status, chapter, tags_text(tags), notes, now()],
+    )?;
+    Ok(())
+}
+
+pub fn remove_story_link(conn: &Connection, id: i64) -> Result<()> {
+    conn.execute("UPDATE story_links SET removed = 1, updated_at = ?2 WHERE id = ?1", params![id, now()])?;
+    Ok(())
+}
+
+/// A link from another device, if newer than this one's.
+pub fn apply_story_link(conn: &Connection, url: &str, l: &crate::syncdata::LinkSync, at: i64) -> Result<bool> {
+    let tags = tags_text(&l.tags);
+    let n = conn.execute(
+        "INSERT INTO story_links(url, site, title, author, status, chapter, tags, notes, added_at, updated_at, removed)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10)
+         ON CONFLICT(url) DO UPDATE SET site = excluded.site, title = excluded.title, author = excluded.author,
+           status = excluded.status, chapter = excluded.chapter, tags = excluded.tags, notes = excluded.notes,
+           updated_at = excluded.updated_at, removed = excluded.removed
+         WHERE story_links.updated_at < excluded.updated_at",
+        params![url, l.site, l.title, l.author, l.status, l.chapter, tags, l.notes, at, i64::from(l.removed)],
+    )?;
+    Ok(n > 0)
 }
 
 // ------------------------------------------------------------- podcasts
@@ -906,7 +1038,7 @@ const BOOK_COLUMNS: &str = "id, path, format, title, author, cover IS NOT NULL,
      added_at, last_opened_at, position, ao3_work_id, chapters_seen,
      chapters_total, complete, last_checked_at, has_update,
      series, series_index, folder, edited, drm, tags, rating, status,
-     ao3_rating, fandoms, webtoon";
+     ao3_rating, fandoms, webtoon, source_url, story_status";
 
 fn row_to_book(r: &rusqlite::Row<'_>) -> rusqlite::Result<Book> {
     let path: String = r.get(1)?;
@@ -939,6 +1071,8 @@ fn row_to_book(r: &rusqlite::Row<'_>) -> rusqlite::Result<Book> {
         ao3_rating: r.get(23)?,
         fandoms: split_tags(r.get::<_, Option<String>>(24)?.as_deref()),
         webtoon: r.get::<_, Option<i64>>(25)?.unwrap_or(0) == 1,
+        source_url: r.get(26)?,
+        story_status: r.get(27)?,
     })
 }
 
@@ -960,17 +1094,18 @@ pub fn set_webtoon(conn: &Connection, id: i64, webtoon: Option<bool>) -> Result<
 /// Books not yet looked at for AO3's rating and fandoms.
 pub fn meta_unscanned(conn: &Connection, limit: usize) -> Result<Vec<(i64, String)>> {
     let mut st = conn.prepare(
-        "SELECT id, path FROM books WHERE meta_scanned IS NULL AND format = 'epub' AND drm IS NULL LIMIT ?1",
+        // 2 = also read for FanFiction.net / Wattpad details and the source.
+        "SELECT id, path FROM books WHERE (meta_scanned IS NULL OR meta_scanned < 2) AND format = 'epub' AND drm IS NULL LIMIT ?1",
     )?;
     let rows = st.query_map(params![limit as i64], |r| Ok((r.get(0)?, r.get(1)?)))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-pub fn set_meta(conn: &Connection, id: i64, rating: Option<&str>, fandoms: &[String]) -> Result<()> {
-    let f = fandoms.join("\n");
+pub fn set_meta(conn: &Connection, id: i64, m: &crate::ao3meta::Meta) -> Result<()> {
+    let f = m.fandoms.join("\n");
     conn.execute(
-        "UPDATE books SET ao3_rating = ?2, fandoms = ?3, meta_scanned = 1 WHERE id = ?1",
-        params![id, rating, if f.is_empty() { None } else { Some(f) }],
+        "UPDATE books SET ao3_rating = ?2, fandoms = ?3, source_url = ?4, story_status = ?5, meta_scanned = 2 WHERE id = ?1",
+        params![id, m.rating, if f.is_empty() { None } else { Some(f) }, m.source, m.status],
     )?;
     Ok(())
 }

@@ -252,7 +252,7 @@ const state = {
   sort: "added",
   // Kept between visits: Android may restart the page when the app has
   // been in the background, which used to drop her back to All books.
-  libView: ["series", "webtoons"].includes(pref("libView", "all")) ? pref("libView", "all") : "all", // "all", "series" or "webtoons"
+  libView: ["series", "webtoons", "links"].includes(pref("libView", "all")) ? pref("libView", "all") : "all", // "all", "series", "webtoons" or "links"
   openSeries: pref("openSeries", "") || null, // the group key being looked at in the Series view
   shelf: pref("shelf", "") || null, // a pinned tag shown as its own tab
   reader: null, // { book, kind, cleanup, next, prev }
@@ -846,6 +846,18 @@ function renderShelf() {
   const shelf = $("#shelf");
   shelf.textContent = "";
   syncLibLayout();
+  // Links: story links instead of books.
+  const links = state.libView === "links";
+  $("#links-pane").hidden = !links;
+  shelf.hidden = links;
+  if (links) {
+    $("#continue-row").hidden = true;
+    $("#series-head").hidden = true;
+    $("#group-by").hidden = true;
+    $("#library-empty").hidden = true;
+    renderLinks();
+    return;
+  }
   $("#library-empty").hidden = state.books.length > 0;
   if (state.shelf && !pinnedShelves().includes(state.shelf)) state.shelf = null;
   const onShelf = (b) => !state.shelf || (b.tags || []).some((t) => t.toLowerCase() === state.shelf.toLowerCase());
@@ -1108,10 +1120,184 @@ function openBookMenu(book) {
   $("#book-menu-convert").textContent = book.format === "mobi" ? "Convert to EPUB" : "Convert to CBZ";
   $("#book-menu-finished").textContent = readStatus(book) === "finished" ? "Mark as unread" : "Mark as finished";
   $("#book-menu-cover").hidden = !book.has_cover;
+  // What the story's site says about it: fandom, rating, complete or not.
+  $("#book-menu-info").textContent = [
+    book.fandoms?.length ? book.fandoms.join(", ") : null,
+    book.ao3_rating ? `Rated ${book.ao3_rating}` : null,
+    book.story_status,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  const siteUrl = bookSiteUrl(book);
+  $("#book-menu-site").hidden = !siteUrl;
+  if (siteUrl) $("#book-menu-site").textContent = `Open on ${siteOfUrl(siteUrl)}`;
   applyTint($("#book-menu"), null);
   coverTint(book).then((t) => menuBook === book && applyTint($("#book-menu"), t));
   $("#book-menu").showModal();
 }
+
+// --------------------------------------------------------- story links
+
+const SITE_NAMES = { "fanfiction.net": "FanFiction.net", "fictionpress.com": "FictionPress", "wattpad.com": "Wattpad", "archiveofourown.org": "AO3" };
+const LINK_STATUS = { "to-read": "To read", reading: "Reading", finished: "Finished", "on-hold": "On hold", dropped: "Dropped" };
+const linkState = { list: [], status: pref("linkStatus", ""), editing: null };
+
+function siteName(site) {
+  return SITE_NAMES[site] || site;
+}
+
+/// Open a story on its site: a FicShelf window on a computer, the browser
+/// on a phone.
+async function openOnSite(url, title) {
+  if (IS_ANDROID) return invoke("open_link", { url }).catch((e) => toast(String(e), true));
+  try {
+    await invoke("open_site_window", { url, title: title || "Story" });
+  } catch {
+    invoke("open_link", { url }).catch((e) => toast(String(e), true));
+  }
+}
+
+async function renderLinks() {
+  try {
+    linkState.list = await invoke("links_list");
+  } catch (e) {
+    logError("links", e);
+  }
+  document.querySelectorAll("#link-status-tabs button").forEach((b) => b.classList.toggle("active", b.dataset.ls === linkState.status));
+  const q = (state.filter || "").trim().toLowerCase();
+  const shown = linkState.list.filter(
+    (l) =>
+      (!linkState.status || l.status === linkState.status) &&
+      (!q || `${l.title} ${l.author || ""} ${l.tags.join(" ")} ${l.notes || ""} ${siteName(l.site)}`.toLowerCase().includes(q)),
+  );
+  const box = $("#links-list");
+  box.textContent = "";
+  if (!shown.length) {
+    box.innerHTML = linkState.list.length
+      ? "<p class='muted'>No links match.</p>"
+      : "<p class='muted'>No story links yet. Paste one above: a FanFiction.net or Wattpad story's address (or any other site's).</p>";
+    return;
+  }
+  for (const l of shown) {
+    const row = document.createElement("article");
+    row.className = "link-row";
+    const site = document.createElement("span");
+    site.className = `site ${l.site === "fanfiction.net" ? "ffn" : l.site === "wattpad.com" ? "wattpad" : ""}`;
+    site.textContent = l.site === "fanfiction.net" ? "FFN" : siteName(l.site);
+    const info = document.createElement("div");
+    info.className = "info";
+    const t = document.createElement("strong");
+    t.textContent = l.title;
+    const sub = document.createElement("span");
+    sub.textContent = [l.author, LINK_STATUS[l.status] || l.status, l.chapter ? `chapter ${l.chapter}` : null, l.tags.length ? l.tags.join(", ") : null]
+      .filter(Boolean)
+      .join(" · ");
+    info.append(t, sub);
+    const acts = document.createElement("div");
+    acts.className = "acts";
+    const open = document.createElement("button");
+    open.className = "primary";
+    open.textContent = "Open";
+    open.addEventListener("click", async () => {
+      const url = await invoke("link_open_url", { id: l.id }).catch(() => l.url);
+      if (l.status === "to-read") {
+        await call("link_update", { ...linkPayload(l), status: "reading" });
+        syncSoon();
+      }
+      openOnSite(url, l.title);
+      renderLinks();
+    });
+    const edit = document.createElement("button");
+    edit.textContent = "Edit";
+    edit.addEventListener("click", () => openLinkDialog(l));
+    acts.append(open, edit);
+    row.append(site, info, acts);
+    box.appendChild(row);
+  }
+}
+
+function linkPayload(l) {
+  return { id: l.id, title: l.title, author: l.author || null, status: l.status, chapter: l.chapter ?? null, tags: l.tags, notes: l.notes || null };
+}
+
+function openLinkDialog(l) {
+  linkState.editing = l;
+  $("#lk-title").value = l.title;
+  $("#lk-author").value = l.author || "";
+  $("#lk-status").value = l.status;
+  $("#lk-chapter").value = l.chapter ?? "";
+  $("#lk-tags").value = l.tags.join(", ");
+  $("#lk-notes").value = l.notes || "";
+  $("#lk-url").textContent = l.url;
+  $("#link-dialog").showModal();
+}
+
+$("#link-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const l = linkState.editing;
+  if (!l) return;
+  const chapter = Number($("#lk-chapter").value);
+  await call("link_update", {
+    id: l.id,
+    title: $("#lk-title").value,
+    author: $("#lk-author").value || null,
+    status: $("#lk-status").value,
+    chapter: Number.isFinite(chapter) && chapter > 0 ? chapter : null,
+    tags: $("#lk-tags").value.split(",").map((t) => t.trim()).filter(Boolean),
+    notes: $("#lk-notes").value || null,
+  });
+  $("#link-dialog").close();
+  syncSoon();
+  renderLinks();
+});
+$("#lk-cancel").addEventListener("click", () => $("#link-dialog").close());
+$("#lk-remove").addEventListener("click", async () => {
+  const l = linkState.editing;
+  if (!l || !(await confirmAsk(`Remove the link to “${l.title}”?`))) return;
+  await call("link_remove", { id: l.id });
+  $("#link-dialog").close();
+  syncSoon();
+  renderLinks();
+});
+$("#link-add").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const url = $("#link-url").value.trim();
+  if (!url) return;
+  try {
+    const l = await invoke("link_add", { url });
+    $("#link-url").value = "";
+    syncSoon();
+    await renderLinks();
+    toast(`Kept “${l.title}”. Tap Edit to fix the title or add the author.`);
+  } catch (err) {
+    toast(String(err), true);
+  }
+});
+document.querySelectorAll("#link-status-tabs button").forEach((b) =>
+  b.addEventListener("click", () => {
+    linkState.status = b.dataset.ls;
+    setPref("linkStatus", linkState.status);
+    renderLinks();
+  }),
+);
+
+/// Where a book came from, as a site's page address.
+function bookSiteUrl(book) {
+  if (book.source_url) return book.source_url;
+  if (book.ao3_work_id) return `https://archiveofourown.org/works/${book.ao3_work_id}`;
+  return null;
+}
+
+function siteOfUrl(url) {
+  const host = (url.match(/^https?:\/\/(?:www\.|m\.)?([^/]+)/i) || [])[1] || "";
+  return siteName(host.toLowerCase());
+}
+
+$("#book-menu-site").addEventListener("click", () => {
+  $("#book-menu").close();
+  const url = menuBook && bookSiteUrl(menuBook);
+  if (url) openOnSite(url, menuBook.title);
+});
 
 // ------------------------------------------------- covers: colour, viewer
 
@@ -3471,6 +3657,8 @@ const opds = { server: null, stack: [], feed: null };
 // Official places to read webtoons and manga online. FicShelf only opens
 // them; it does not download or store anything from them.
 const WEBTOON_SITES = [
+  ["FanFiction.net", "https://www.fanfiction.net/", "Fan fiction (keep stories under Library → Links)"],
+  ["Wattpad", "https://www.wattpad.com/", "Original stories and fan fiction"],
   ["WEBTOON", "https://www.webtoons.com/", "Webtoons, free episodes"],
   ["Tapas", "https://tapas.io/", "Webtoons and novels"],
   ["MANGA Plus", "https://mangaplus.shueisha.co.jp/", "Shueisha's manga, free"],

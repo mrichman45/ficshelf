@@ -49,6 +49,7 @@
             <button data-libview="all" class="active" role="tab">All books</button>
             <button data-libview="series" role="tab">Series</button>
             <button data-libview="webtoons" role="tab">Webtoons</button>
+            <button data-libview="links" role="tab">Links</button>
             <span id="shelf-tabs" class="shelf-tabs"></span>
           </div>
           <input id="filter" type="search" placeholder="Filter… (try tag:comfort or rating:>=4)" />
@@ -65,7 +66,7 @@
             <option value="fandom">By fandom</option>
             <option value="tag">By tag</option>
             <option value="status">By status</option>
-            <option value="rating">By AO3 rating</option>
+            <option value="rating">By rating</option>
             <option value="folder">By folder</option>
           </select>
           <button id="sort-dir" title="Reverse the order" aria-label="Reverse the order"></button>
@@ -88,6 +89,24 @@
         <div id="arrange-bar" class="arrange-bar" hidden>
           <span>Drag books into the order you want.</span>
           <button id="arrange-done" class="primary">Done</button>
+        </div>
+        <div id="links-pane" hidden>
+          <form id="link-add" class="lookup-form">
+            <input id="link-url" type="url" placeholder="Paste a FanFiction.net or Wattpad story link" />
+            <button type="submit">Keep</button>
+          </form>
+          <p class="muted small">
+            For stories FicShelf can't download. The link is kept here with your
+            status, chapter, tags and notes, and opens on the site. Synced
+            like the rest of your library.
+          </p>
+          <div class="tabs" id="link-status-tabs" role="tablist">
+            <button data-ls="" role="tab">All</button>
+            <button data-ls="to-read" role="tab">To read</button>
+            <button data-ls="reading" role="tab">Reading</button>
+            <button data-ls="finished" role="tab">Finished</button>
+          </div>
+          <div id="links-list" class="links-list"></div>
         </div>
         <div id="shelf" class="shelf"></div>
         <p id="library-empty" class="empty" hidden>
@@ -374,7 +393,7 @@
             else that offers an OPDS catalogue.
           </p>
           <div id="servers-list" class="servers-list"></div>
-          <h3 class="sites-head">Webtoon and manga sites</h3>
+          <h3 class="sites-head">Story, webtoon and manga sites</h3>
           <p class="muted small">
             Read on the official sites, with your own account there. On a
             computer they open in a FicShelf window; on a phone, in your browser.
@@ -743,6 +762,8 @@
     <!-- Long-press (phone) or right-click (desktop) on a cover. -->
     <dialog id="book-menu" class="sheet">
       <p id="book-menu-title" class="sheet-title"></p>
+      <p id="book-menu-info" class="muted small"></p>
+      <button id="book-menu-site" hidden>Open on the site</button>
       <button id="book-menu-edit">Edit details</button>
       <button id="book-menu-finished">Mark as finished</button>
       <button id="book-menu-cover">View cover</button>
@@ -1062,6 +1083,32 @@
         <button id="update-notes" hidden>What's new</button>
         <button id="update-close">Close</button>
       </div>
+    </dialog>
+
+    <dialog id="link-dialog" class="sheet">
+      <form id="link-form" method="dialog">
+        <h3>Story link</h3>
+        <label>Title <input id="lk-title" type="text" /></label>
+        <label>Author <input id="lk-author" type="text" /></label>
+        <label>Status
+          <select id="lk-status">
+            <option value="to-read">To read</option>
+            <option value="reading">Reading</option>
+            <option value="finished">Finished</option>
+            <option value="on-hold">On hold</option>
+            <option value="dropped">Dropped</option>
+          </select>
+        </label>
+        <label>Chapter you're on <input id="lk-chapter" type="number" min="1" inputmode="numeric" /></label>
+        <label>Tags <input id="lk-tags" type="text" placeholder="comfort, slow burn" /></label>
+        <label>Notes <textarea id="lk-notes" rows="3"></textarea></label>
+        <p id="lk-url" class="muted small"></p>
+        <div class="row">
+          <button type="button" id="lk-remove" class="danger">Remove</button>
+          <button type="button" id="lk-cancel">Cancel</button>
+          <button type="submit" class="primary">Save</button>
+        </div>
+      </form>
     </dialog>
 
     <dialog id="side-picker" class="sheet">

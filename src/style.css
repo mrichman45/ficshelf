@@ -1585,3 +1585,18 @@ input.narrow { width: 5em; display: inline-block; }
 .pod-show-head img { width: 120px; height: 120px; border-radius: 8px; object-fit: cover; background: var(--line); }
 .pod-about { max-height: 6.5em; overflow: auto; }
 #pod-results:empty { display: none; }
+
+/* -------------------------------------------------------- story links */
+
+#links-pane[hidden] { display: none; }
+.links-list { display: flex; flex-direction: column; gap: 8px; margin: 10px 0 80px; }
+.link-row { display: flex; gap: 10px; align-items: center; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); }
+.link-row .site { flex: 0 0 auto; font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 999px; background: var(--panel-2); color: var(--ink-dim); text-transform: uppercase; letter-spacing: 0.03em; }
+.link-row .site.ffn { background: #2a3d66; color: #dfe7ff; }
+.link-row .site.wattpad { background: #ff500a; color: #fff; }
+.link-row .info { flex: 1 1 auto; min-width: 0; }
+.link-row .info strong { display: block; overflow-wrap: anywhere; }
+.link-row .info span { font-size: 12px; color: var(--ink-dim); }
+.link-row .acts { display: flex; gap: 6px; flex: 0 0 auto; }
+#link-form { display: flex; flex-direction: column; gap: 8px; }
+#link-form textarea, #link-form input, #link-form select { width: 100%; box-sizing: border-box; }

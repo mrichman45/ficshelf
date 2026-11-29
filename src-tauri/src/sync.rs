@@ -189,6 +189,24 @@ pub async fn run(
         for (url, at) in gone {
             file.podcasts.entry(url).or_default().follow = Some(sd::Stamped { value: false, at });
         }
+        for l in db::story_links(&c)? {
+            file.links.insert(
+                l.url.clone(),
+                sd::Stamped {
+                    value: sd::LinkSync {
+                        site: l.site,
+                        title: l.title,
+                        author: l.author,
+                        status: l.status,
+                        chapter: l.chapter,
+                        tags: l.tags,
+                        notes: l.notes,
+                        removed: l.removed,
+                    },
+                    at: l.updated_at,
+                },
+            );
+        }
         for (pid, guid, position, played, at) in db::episode_states(&c)? {
             let Some(url) = url_of.get(&pid) else { continue };
             if let Some(p) = file.podcasts.get_mut(url) {
@@ -295,6 +313,15 @@ pub async fn run(
                 if db::apply_episode_state(&c, id, guid, st.value.position, st.value.played, st.at)? {
                     summary.positions += 1;
                 }
+            }
+        }
+    }
+
+    {
+        let c = lock()?;
+        for (url, l) in &merged.links {
+            if db::apply_story_link(&c, url, &l.value, l.at)? {
+                summary.details += 1;
             }
         }
     }

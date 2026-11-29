@@ -30,6 +30,28 @@ pub struct SyncFile {
     /// episode (by the episode's guid).
     #[cfg_attr(not(nodeps), serde(default))]
     pub podcasts: BTreeMap<String, PodSync>,
+    /// Story links (FanFiction.net, Wattpad…), by address.
+    #[cfg_attr(not(nodeps), serde(default))]
+    pub links: BTreeMap<String, Stamped<LinkSync>>,
+}
+
+#[cfg_attr(not(nodeps), derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LinkSync {
+    pub site: String,
+    pub title: String,
+    #[cfg_attr(not(nodeps), serde(default))]
+    pub author: Option<String>,
+    pub status: String,
+    #[cfg_attr(not(nodeps), serde(default))]
+    pub chapter: Option<i64>,
+    #[cfg_attr(not(nodeps), serde(default))]
+    pub tags: Vec<String>,
+    #[cfg_attr(not(nodeps), serde(default))]
+    pub notes: Option<String>,
+    /// Removed (kept so the removal reaches her other devices).
+    #[cfg_attr(not(nodeps), serde(default))]
+    pub removed: bool,
 }
 
 #[cfg_attr(not(nodeps), derive(serde::Serialize, serde::Deserialize))]
@@ -197,7 +219,17 @@ pub fn merge(a: &SyncFile, b: &SyncFile) -> SyncFile {
         );
     }
 
-    SyncFile { version: VERSION, books, tombstones, podcasts }
+    let mut links = a.links.clone();
+    for (url, l) in &b.links {
+        match links.get(url) {
+            Some(mine) if mine.at >= l.at => {}
+            _ => {
+                links.insert(url.clone(), l.clone());
+            }
+        }
+    }
+
+    SyncFile { version: VERSION, books, tombstones, podcasts, links }
 }
 
 /// A fingerprint of a file's contents for matching books across devices:
@@ -333,6 +365,20 @@ mod tests {
         let u2 = new_uid(123_456_789, 2, "dev");
         assert_ne!(u1, u2);
         assert_ne!(new_uid(1, 1, "a"), new_uid(1, 1, "b"));
+    }
+
+    #[test]
+    fn links_merge() {
+        let l = |title: &str, at| Stamped { value: LinkSync { title: title.into(), status: "to-read".into(), ..Default::default() }, at };
+        let mut fa = SyncFile::default();
+        let mut fb = SyncFile::default();
+        fa.links.insert("u1".into(), l("Old", 1));
+        fb.links.insert("u1".into(), l("New", 2));
+        fb.links.insert("u2".into(), l("Other", 1));
+        for m in [merge(&fa, &fb), merge(&fb, &fa)] {
+            assert_eq!(m.links["u1"].value.title, "New");
+            assert_eq!(m.links.len(), 2);
+        }
     }
 
     #[test]
