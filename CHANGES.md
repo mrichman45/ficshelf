@@ -2,6 +2,10 @@
 
 Each release's section here is shown at the top of its page on GitHub.
 
+## 2.3.4
+
+- The Library resizes smoothly: covers grow and shrink with the window instead of jumping to phone size below 720 pixels, the Continue reading row matches the grid, and long titles stop at two lines so cards line up.
+
 ## 2.3.3
 
 - **Update from the right-click menu**: right-click FicShelf in the application menu or on the taskbar → **Check for updates now**. FicShelf downloads the new version and installs it itself (on CachyOS/Arch it asks for your password, as for any system program; on Windows the installer opens), then starts again. The banner's button is now **Update now** too.
