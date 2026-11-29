@@ -156,11 +156,11 @@ pub fn from_epub(path: &Path) -> Meta {
     let Ok(file) = std::fs::File::open(path) else { return Meta::default() };
     let Ok(mut zip) = zip::ZipArchive::new(file) else { return Meta::default() };
     // The story's address, from the OPF.
-    let source = zip
+    let opf_name = zip
         .file_names()
         .find(|n| n.to_lowercase().ends_with(".opf"))
-        .map(str::to_string)
-        .and_then(|n| {
+        .map(str::to_string);
+    let source = opf_name.and_then(|n| {
             let mut f = zip.by_name(&n).ok()?;
             let mut s = String::new();
             f.read_to_string(&mut s).ok()?;
