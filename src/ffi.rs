@@ -191,6 +191,8 @@ api! {
     FPDFText_IsGenerated(tp: H, i: c_int) -> c_int;
     FPDFText_GetCharBox(t: H, i: c_int, l: *mut c_double, r: *mut c_double, b: *mut c_double, top: *mut c_double) -> c_int;
     FPDFText_GetLooseCharBox(tp: H, i: c_int, r: *mut RectF) -> c_int;
+    FPDFFormObj_CountObjects(o: H) -> c_int;
+    FPDFFormObj_GetObject(o: H, i: std::ffi::c_ulong) -> H;
     FPDFText_GetTextObject(tp: H, i: c_int) -> H;
     FPDFBookmark_GetFirstChild(d: H, b: H) -> H;
     FPDFBookmark_GetNextSibling(d: H, b: H) -> H;

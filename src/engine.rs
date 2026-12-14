@@ -434,6 +434,20 @@ impl Pdf {
                 .collect()
         })
     }
+    /// Each character with the text object that draws it (null when PDFium can't tell)
+    pub fn chars_with_owner(&self, i: usize) -> Result<Vec<(Ch, H)>> {
+        let m = self.view_matrix(i)?;
+        self.with_text(i, |_, tp| unsafe {
+            (0..FPDFText_CountChars(tp))
+                .map(|k| {
+                    let mut r = RectF::default();
+                    FPDFText_GetLooseCharBox(tp, k, &mut r);
+                    let c = char::from_u32(FPDFText_GetUnicode(tp, k)).unwrap_or('\u{fffd}');
+                    (Ch { c, r: m.rect(&Rect::new(r.left as f64, r.bottom as f64, r.right as f64, r.top as f64)) }, FPDFText_GetTextObject(tp, k))
+                })
+                .collect()
+        })
+    }
     pub fn text(&self, i: usize) -> Result<String> {
         Ok(self.chars(i)?.iter().map(|c| c.c).filter(|c| *c != '\0' && *c != '\r').collect())
     }

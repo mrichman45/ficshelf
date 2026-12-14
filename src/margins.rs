@@ -103,6 +103,18 @@ impl Pdf {
         let mut kinds: [Vec<(Rect, Mat)>; 4] = Default::default();
         // Size and color of each run of text, so that a footer is not joined to page text beside it
         let mut looks: Vec<(f64, [u32; 3])> = vec![];
+        // Which object draws which letters: a footer is read from its own letters only, never from
+        // page text that happens to lie inside its box.
+        let (mut text_h, mut form_h): (Vec<H>, Vec<HashSet<usize>>) = (vec![], vec![]);
+        fn inner(o: H, out: &mut HashSet<usize>, depth: u32) {
+            if depth > 8 { return; }
+            unsafe {
+                for k in 0..FPDFFormObj_CountObjects(o).max(0) {
+                    let x = FPDFFormObj_GetObject(o, k as std::ffi::c_ulong);
+                    match FPDFPageObj_GetType(x) { 1 => { out.insert(x as usize); } 5 => inner(x, out, depth + 1), _ => {} }
+                }
+            }
+        }
         unsafe {
             for k in 0..FPDFPage_CountObjects(p) {
                 let o = FPDFPage_GetObject(p, k);
@@ -110,6 +122,8 @@ impl Pdf {
                 let (mut l, mut b, mut r, mut t) = (0f32, 0f32, 0f32, 0f32);
                 FPDFPageObj_GetBounds(o, &mut l, &mut b, &mut r, &mut t);
                 let m = obj_matrix(o);
+                if slot == 0 { text_h.push(o); }
+                if slot == 3 { let mut set = HashSet::new(); inner(o, &mut set, 0); form_h.push(set); }
                 if slot == 0 {
                     let (mut size, mut c) = (0f32, [0u32; 4]);
                     FPDFTextObj_GetFontSize(o, &mut size);
@@ -123,11 +137,12 @@ impl Pdf {
         content::check(page.shows.len() == text.len())?;
         let at: Vec<Mat> = text.iter().map(|t| t.1).collect();
         let band = (h * 0.13).min(100.);
-        let chars = self.chars(i)?;
-        let words = |r: &Rect| -> String {
+        let chars = self.chars_with_owner(i)?;
+        let words = |r: &Rect, own: &HashSet<usize>| -> String {
             let mut out = String::new();
             let mut end: Option<Rect> = None;
-            for c in chars.iter().filter(|c| !c.c.is_control() && c.c != ' ' && r.grow(0.6).contains(pt((c.r.x0 + c.r.x1) / 2., (c.r.y0 + c.r.y1) / 2.))) {
+            for (c, o) in chars.iter().filter(|(c, o)| !c.c.is_control() && c.c != ' ' && (o.is_null() || own.is_empty() || own.contains(&(*o as usize))) && r.grow(0.6).contains(pt((c.r.x0 + c.r.x1) / 2., (c.r.y0 + c.r.y1) / 2.))) {
+                let _ = o;
                 if end.is_some_and(|e| c.r.x0 - e.x1 > e.h() * 0.12 || c.r.x1 < e.x0 || c.r.y0 > e.y1 || c.r.y1 < e.y0) {
                     out.push(' ');
                 }
@@ -176,7 +191,12 @@ impl Pdf {
                 if if b.top { edge > band } else { edge < h - band } { b.body = true; break; }
             }
             b.off = if b.top { b.area.y1 } else { h - b.area.y0 };
-            let t = b.text.take().map(|_| words(&b.area)).filter(|t| !t.trim().is_empty());
+            let own: HashSet<usize> = b.parts.iter().flat_map(|p| match p {
+                Part::Text(n) => text_h.get(*n).map(|h| HashSet::from([*h as usize])).unwrap_or_default(),
+                Part::Form(n) => form_h.get(*n).cloned().unwrap_or_default(),
+                _ => HashSet::new(),
+            }).collect();
+            let t = b.text.take().map(|_| words(&b.area, &own)).filter(|t| !t.trim().is_empty());
             b.key = match &t {
                 Some(t) => normal(t),
                 // Invisible blanks go along with whatever else goes.

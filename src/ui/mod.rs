@@ -1050,6 +1050,8 @@ impl App {
                     if off && same || (new && id == "header") {
                         // Ready for the next one, in the same style.
                         p.turn_to(Entry::new(tools::free_slot(id, &p.mine)));
+                        // After a removal, not a copy of what was just taken off
+                        if off { for k in ["tl", "tc", "tr", "bl", "bc", "br"] { if p.t.opts.contains_key(k) { p.t.opts.insert(k.into(), String::new()); } } }
                     } else if same {
                         p.old = None;
                         p.had = true;
