@@ -359,7 +359,13 @@ impl Panel {
                 self.old = None;
                 match self.mine.iter().find(|m| m.0 == e.slot) {
                     Some(m) => { self.t.opts.extend(m.1.clone()); self.had = true; }
-                    None => { for k in boxes { if self.t.opts.contains_key(k) { self.t.opts.insert(k.into(), String::new()); } } if id == "header" { self.t.opts.insert("first".into(), "1".into()); } }
+                    // A new one starts as a copy of what was there, on the pages after it,
+                    // so a run of exhibit footers only needs the letter changed.
+                    None => {
+                        let pages = self.t.opts.get("pages").cloned().unwrap_or_default();
+                        if let Some(next) = next_range(&pages, self.t.count) { self.t.opts.insert("pages".into(), next); }
+                        if id == "header" { self.t.opts.insert("first".into(), "1".into()); }
+                    }
                 }
                 self.slot = e.slot;
             }
@@ -997,6 +1003,16 @@ impl App {
                 (g.labels, p.problem) = match r { Ok(l) => (l, None), Err(e) => (vec![], Some(cli::explain(&e))) };
                 // Show problems with letters or fonts before Add is pressed.
                 if let Some((k, l)) = g.labels.first() { if let Err(e) = Pdf::preview_labels(d.sizes[*k], &[l], 0.2) { p.problem = Some(cli::explain(&e)); } }
+                // A new one exactly like one already there would only double it up.
+                let same_as = |o: &std::collections::BTreeMap<String, String>| ["tl", "tc", "tr", "bl", "bc", "br", "pages"].iter().all(|k| o.get(*k).map(|v| v.trim()).unwrap_or("") == opts.get(*k).map(|v| v.trim()).unwrap_or(""));
+                let found_same = p.found.iter().any(|f| {
+                    let k = format!("{}{}", if f.top { 't' } else { 'b' }, f.side);
+                    ["tl", "tc", "tr", "bl", "bc", "br"].iter().all(|b| opts.get(*b).map(|v| v.trim()).unwrap_or("") == if *b == k { f.code.trim() } else { "" })
+                        && opts.get("pages").map(|v| v.trim()).unwrap_or("") == f.range.trim()
+                });
+                if p.problem.is_none() && !p.had && p.old.is_none() && (found_same || p.mine.iter().any(|m| same_as(&m.1))) {
+                    p.problem = Some("This is the same as one already in this PDF. Change the text or the pages for the new one.".into());
+                }
                 if fresh { d.ghost = Some(Ghost { base: None, ..Default::default() }); }
                 let stale = fresh || was || g.behind;
                 if stale { d.set_ghost(Some(g)); d.repaint_all(); } else { d.ghost = Some(g); }
@@ -3230,4 +3246,15 @@ fn hold(p: &Path) -> Option<std::fs::File> {
         o.share_mode(1); // FILE_SHARE_READ
     }
     o.open(p).ok()
+}
+
+/// "1-10" gives "11-", "3" gives "4-": the pages after a range. None for all pages or a list.
+fn next_range(r: &str, count: Option<usize>) -> Option<String> {
+    let r = r.trim();
+    let last = r.rsplit('-').next()?.trim();
+    if r.is_empty() || r.contains(',') || r.ends_with('-') { return None; }
+    let n: usize = last.parse().ok()?;
+    // Already at the end: keep the same pages
+    if count.is_some_and(|c| n >= c) { return None; }
+    Some(format!("{}-", n + 1))
 }
