@@ -4565,7 +4565,7 @@ dependencies = [
 
 [[package]]
 name = "pagewright"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "ab_glyph",
  "aes",

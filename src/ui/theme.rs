@@ -167,6 +167,10 @@ pub fn canvas(dark: bool) -> Color32 {
 pub fn muted(ui: &egui::Ui) -> Color32 {
     if ui.visuals().dark_mode { Color32::from_rgb(0xA3, 0xAD, 0xAA) } else { Color32::from_rgb(0x5B, 0x67, 0x63) }
 }
+/// Amber, for a note that doesn't stop anything
+pub fn warn(ui: &egui::Ui) -> Color32 {
+    if ui.visuals().dark_mode { Color32::from_rgb(0xE8, 0xB8, 0x4A) } else { Color32::from_rgb(0x9A, 0x5B, 0x00) }
+}
 pub fn primary(text: impl Into<String>) -> egui::Button<'static> {
     egui::Button::new(egui::RichText::new(text.into()).color(Color32::WHITE).font(semibold(14.0))).fill(ACCENT)
 }

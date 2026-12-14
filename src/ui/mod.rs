@@ -263,6 +263,8 @@ struct Panel {
     /// Document version and settings last shown
     key: (usize, String),
     problem: Option<String>,
+    /// Worth knowing, but Add still works
+    warn: Option<String>,
 }
 
 /// The Resize pages window
@@ -913,7 +915,7 @@ impl App {
         if self.tab == Tab::Pages { self.tab = Tab::Edit; }
         self.close_panel();
         self.mode = Mode::Select;
-        self.panel = Some(Panel { had: !mine.is_empty(), mine, slot, looking: false, seen: 0, found: vec![], old: None, looked: 0, doc, t, key: (0, String::new()), problem: None });
+        self.panel = Some(Panel { had: !mine.is_empty(), mine, slot, looking: false, seen: 0, found: vec![], old: None, looked: 0, doc, t, key: (0, String::new()), problem: None, warn: None });
     }
     fn close_panel(&mut self) {
         if let Some(p) = self.panel.take() { if let Some(d) = self.by_id(p.doc) { d.set_ghost(None); } }
@@ -921,7 +923,7 @@ impl App {
     fn panel_ui(&mut self, ctx: &egui::Context) {
         if self.panel.as_ref().is_some_and(|p| Some(p.doc) != self.active) { self.close_panel(); }
         let Some(mut p) = self.panel.take() else { return };
-        if let Some(d) = self.by_id(p.doc) { p.t.here = Some(d.selected_range()); }
+        if let Some(d) = self.by_id(p.doc) { p.t.here = Some(d.selected_range()); p.t.count = Some(d.sizes.len()); }
         let id = p.t.tool.id;
         let (mut go, mut off, mut close, mut fail) = (false, false, false, None);
         let mut want = None;
@@ -937,6 +939,7 @@ impl App {
             // The buttons stay in view at the bottom however long the list above them gets
             egui::TopBottomPanel::bottom("layer_buttons").show_separator_line(true).frame(egui::Frame::NONE.inner_margin(egui::Margin { left: 0, right: 0, top: 8, bottom: 10 })).show_inside(ui, |ui| {
                 if let Some(e) = &p.problem { ui.label(RichText::new(e).color(theme::muted(ui))); ui.add_space(4.); }
+                if let Some(w) = &p.warn { ui.label(RichText::new(w).color(theme::warn(ui))); ui.add_space(4.); }
                 ui.horizontal_wrapped(|ui| {
                     go = ui.add_enabled(p.problem.is_none(), theme::primary(if p.had || p.old.is_some() { "Update" } else { "Add to This PDF" })).clicked();
                     off = ui.add_enabled(p.had || p.old.is_some(), egui::Button::new(format!("{}  Remove", ic::TRASH))).clicked();
@@ -1010,9 +1013,8 @@ impl App {
                     ["tl", "tc", "tr", "bl", "bc", "br"].iter().all(|b| opts.get(*b).map(|v| v.trim()).unwrap_or("") == if *b == k { f.code.trim() } else { "" })
                         && opts.get("pages").map(|v| v.trim()).unwrap_or("") == f.range.trim()
                 });
-                if p.problem.is_none() && !p.had && p.old.is_none() && (found_same || p.mine.iter().any(|m| same_as(&m.1))) {
-                    p.problem = Some("This is the same as one already in this PDF. Change the text or the pages for the new one.".into());
-                }
+                p.warn = (p.problem.is_none() && !p.had && p.old.is_none() && (found_same || p.mine.iter().any(|m| same_as(&m.1))))
+                    .then(|| "Same text and pages as one already in this PDF. Change the letter or the pages first, or Add will put a second copy on top.".into());
                 if fresh { d.ghost = Some(Ghost { base: None, ..Default::default() }); }
                 let stale = fresh || was || g.behind;
                 if stale { d.set_ghost(Some(g)); d.repaint_all(); } else { d.ghost = Some(g); }
