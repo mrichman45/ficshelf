@@ -1085,6 +1085,21 @@ pub fn labels(id: &str, d: &Pdf, o: &BTreeMap<String, String>, name: &str, bates
     Ok(out)
 }
 const LAYERS: &str = "PagewrightLayers";
+/// The pages (counted from 0) each of this document's own Pagewright layers is on; None means all.
+/// Stamps carrying a layer name that isn't listed here came in with pages from another file.
+pub fn layer_pages(doc: &lopdf::Document) -> std::collections::HashMap<String, Option<std::collections::HashSet<usize>>> {
+    let n = doc.get_pages().len();
+    let get = || -> Option<std::collections::HashMap<String, Option<std::collections::HashSet<usize>>>> {
+        let p = doc.dereference(doc.catalog().ok()?.get(LAYERS.as_bytes()).ok()?).ok()?.1.as_dict().ok()?;
+        Some(p.iter().map(|(k, v)| {
+            let o: BTreeMap<String, String> = serde_json::from_str(&crate::structure::untext(v)).unwrap_or_default();
+            let r = o.get("pages").map(|r| split_subset(r).0.trim().to_string()).unwrap_or_default();
+            let pages = (!r.is_empty()).then(|| parse_ranges(&r, n).ok()).flatten().map(|v| v.into_iter().flatten().collect());
+            (String::from_utf8_lossy(k).into_owned(), pages)
+        }).collect())
+    };
+    get().unwrap_or_default()
+}
 /// Keep the settings in the PDF, so that Update can start from them.
 pub fn remember_layer(d: &mut Pdf, id: &str, o: Option<&BTreeMap<String, String>>) -> Result<()> {
     d.restructure(|doc| note_layer(doc, id, o))

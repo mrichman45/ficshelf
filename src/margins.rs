@@ -53,13 +53,14 @@ pub struct Found {
     pub style: Option<(String, f64, Rgb, bool, bool)>,
 }
 
-/// "C - 12": an exhibit or section, and the page in it. Returns where the number starts.
+/// "C - 12" or "AAAAAAA - 3": an exhibit or section, and the page in it. Exhibit letters double up
+/// after Z (AA, BB, ... then AAA), so long names happen in big packets. Returns where the number starts.
 fn stamped(s: &str) -> Option<usize> {
     let t = s.trim_end();
     let d = t.len() - t.bytes().rev().take_while(u8::is_ascii_digit).count();
     let (head, num) = t.split_at(d);
     let name = head.trim_end().strip_suffix(['-', '–', '—'])?.trim();
-    ((1..=4).contains(&num.len()) && (1..=6).contains(&name.chars().count()) && name.chars().all(|c| c.is_alphanumeric() || c == '.')).then_some(d)
+    ((1..=4).contains(&num.len()) && (1..=16).contains(&name.chars().count()) && name.chars().all(|c| c.is_alphanumeric() || c == '.')).then_some(d)
 }
 fn normal(s: &str) -> String {
     // Exhibits 1 and 2 are two different footers, so only the page counts as "some number".
@@ -96,7 +97,9 @@ fn numbers(s: &str) -> Vec<(Range<usize>, i64)> {
 
 impl Pdf {
     /// What stands in the margins of page `i`, or nothing if the page can't be taken apart safely.
-    fn margin_bits(&self, doc: &lopdf::Document, id: lopdf::ObjectId, i: usize) -> Result<(content::Page, Vec<Mat>, Vec<Bit>)> {
+    /// `strict`: only when Pagewright's own reading of the page lines up with PDFium's, as changing
+    /// it needs. Without it, a page that doesn't line up is still read, for finding.
+    fn margin_bits(&self, doc: &lopdf::Document, id: lopdf::ObjectId, i: usize, strict: bool, own: &HashMap<String, Option<HashSet<usize>>>) -> Result<(content::Page, Vec<Mat>, Vec<Bit>)> {
         let page = content::Page::read(doc, id)?;
         let (view, (w, h)) = (self.view_matrix(i)?, self.page_size(i));
         let p = self.page(i)?;
@@ -134,7 +137,8 @@ impl Pdf {
             }
         }
         let [text, pics, paths, forms] = kinds;
-        content::check(page.shows.len() == text.len())?;
+        let aligned = page.shows.len() == text.len();
+        if strict { content::check(aligned)?; }
         let at: Vec<Mat> = text.iter().map(|t| t.1).collect();
         let band = (h * 0.13).min(100.);
         let chars = self.chars_with_owner(i)?;
@@ -152,9 +156,12 @@ impl Pdf {
             out
         };
         let mut bits: Vec<Bit> = vec![];
-        let mut add = |part: Part, r: &Rect, mark: content::Mark| {
+        let mut add = |part: Part, r: &Rect, mark: content::Mark, layer: Option<&str>| {
             let (marked, top) = match mark {
-                content::Mark::Ours => return,
+                // Pagewright's own, here: changed in its own way. One that came in with pages from
+                // another file is a header or footer like any other.
+                content::Mark::Ours if layer.is_some_and(|l| own.get(l).is_some_and(|p| p.as_ref().is_none_or(|p| p.contains(&i)))) => return,
+                content::Mark::Ours => (true, r.y1 < h / 2.),
                 content::Mark::Header => (true, true),
                 content::Mark::Footer => (true, false),
                 content::Mark::Other if r.y0 > -1. && r.y1 < band && r.x1 > 0. && r.x0 < w => (false, true),
@@ -177,10 +184,13 @@ impl Pdf {
             }
             bits.push(Bit { page: i, top, marked, area: *r, text: wordy.then(String::new), key: String::new(), off: 0., parts: vec![part], body: false });
         };
-        for (n, (r, _)) in text.iter().enumerate() { add(Part::Text(n), r, page.mark(&page.show_span(n))); }
-        if page.images.len() == pics.len() { for (n, (r, _)) in pics.iter().enumerate() { add(Part::Image(n), r, page.mark(&page.images[n])); } }
-        if page.paths.len() == paths.len() { for (n, (r, _)) in paths.iter().enumerate() { add(Part::Path(n), r, page.mark(&page.paths[n])); } }
-        if page.forms.len() == forms.len() { for (n, (r, _)) in forms.iter().enumerate() { add(Part::Form(n), r, page.mark(&page.forms[n])); } }
+        for (n, (r, _)) in text.iter().enumerate() {
+            let (m, l) = if aligned { let s = page.show_span(n); (page.mark(&s), page.layer_name(&s)) } else { (content::Mark::Other, None) };
+            add(Part::Text(n), r, m, l);
+        }
+        if page.images.len() == pics.len() { for (n, (r, _)) in pics.iter().enumerate() { add(Part::Image(n), r, page.mark(&page.images[n]), page.layer_name(&page.images[n])); } }
+        if page.paths.len() == paths.len() { for (n, (r, _)) in paths.iter().enumerate() { add(Part::Path(n), r, page.mark(&page.paths[n]), page.layer_name(&page.paths[n])); } }
+        if page.forms.len() == forms.len() { for (n, (r, _)) in forms.iter().enumerate() { add(Part::Form(n), r, page.mark(&page.forms[n]), page.layer_name(&page.forms[n])); } }
         for b in &mut bits {
             // Follow the lines toward the middle of the page. A header ends in a gap before that.
             let (mut edge, mut tall) = (if b.top { b.area.y1 } else { b.area.y0 }, b.area.h().max(4.));
@@ -210,13 +220,14 @@ impl Pdf {
     }
     /// Only those that count as header or footer: labeled as such, or repeated in the same place.
     /// `lone`: "C - 1" counts even where an exhibit has only that one page.
-    fn margin_scan(&self, doc: &lopdf::Document, pages: &[usize], lone: bool, step: &mut dyn FnMut(f64)) -> Vec<Bit> {
+    fn margin_scan(&self, doc: &lopdf::Document, pages: &[usize], lone: bool, strict: bool, step: &mut dyn FnMut(f64)) -> Vec<Bit> {
         let ids = doc.get_pages();
+        let own = crate::tools::layer_pages(doc);
         let mut all: Vec<Bit> = vec![];
         for (k, i) in pages.iter().enumerate() {
             step(k as f64 / pages.len() as f64);
             if let Some(id) = ids.get(&(*i as u32 + 1)) {
-                if let Ok((_, _, b)) = self.margin_bits(doc, *id, *i) { all.extend(b); }
+                if let Ok((_, _, b)) = self.margin_bits(doc, *id, *i, strict, &own) { all.extend(b); }
             }
             self.trim_pages(16);
         }
@@ -250,7 +261,7 @@ impl Pdf {
         let total = self.page_count();
         let pages: Vec<usize> = (0..total).collect();
         let mut groups: Vec<Vec<Bit>> = vec![];
-        for b in self.margin_scan(&doc, &pages, true, &mut |_| {}) {
+        for b in self.margin_scan(&doc, &pages, true, false, &mut |_| {}) {
             match groups.iter_mut().find(|g| g[0].top == b.top && g[0].key == b.key) { Some(g) => g.push(b), None => groups.push(vec![b]) }
         }
         groups.retain(|g| g[0].text.is_some());
@@ -292,7 +303,8 @@ impl Pdf {
         let mut doc = lopdf::Document::load_mem(&self.data)?;
         let all: Vec<usize> = only.map_or_else(|| (0..self.page_count()).collect(), |o| o.to_vec());
         let mut by: BTreeMap<usize, Vec<Bit>> = BTreeMap::new();
-        let found = self.margin_scan(&doc, &all, !sure, &mut |f| step(f * 0.4));
+        let found = self.margin_scan(&doc, &all, !sure, false, &mut |f| step(f * 0.4));
+        let own = crate::tools::layer_pages(&doc);
         let labeled = sure && found.iter().any(|b| b.marked && b.key != " ");
         for b in found {
             if labeled && !b.marked { continue; }
@@ -305,7 +317,8 @@ impl Pdf {
         let mut left = 0;
         for (i, bits) in &by {
             let id = ids[&(*i as u32 + 1)];
-            let (page, at, _) = self.margin_bits(&doc, id, *i)?;
+            // A page Pagewright can't take apart safely keeps what it has.
+            let Ok((page, at, _)) = self.margin_bits(&doc, id, *i, true, &own) else { left += 1; continue };
             let mut ch = content::Changes::default();
             for p in bits.iter().flat_map(|b| &b.parts) {
                 match p {

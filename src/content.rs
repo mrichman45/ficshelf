@@ -49,6 +49,8 @@ pub struct Page {
     /// Uses of drawings kept elsewhere in the file
     pub forms: Vec<Range<usize>>,
     marks: Vec<(Range<usize>, Mark)>,
+    /// Pagewright's layer name for each of its own marked stretches
+    names: Vec<(Range<usize>, String)>,
     pub src: Vec<u8>,
     pub shows: Vec<Show>,
     pub images: Vec<Range<usize>>,
@@ -209,13 +211,17 @@ impl Page {
             }).flat_map(|n| [b"/".to_vec(), n].concat()).collect();
             mark_of(&flat)
         };
-        let mut p = Page { forms: vec![], marks: vec![], src, shows: vec![], images: vec![], paths: vec![], depth: 0, min_depth: 0, id, fonts };
+        let mut p = Page { forms: vec![], marks: vec![], names: vec![], src, shows: vec![], images: vec![], paths: vec![], depth: 0, min_depth: 0, id, fonts };
         p.scan(&is_image, &label)?;
         Ok(p)
     }
 
     pub fn mark(&self, r: &Range<usize>) -> Mark {
         self.marks.iter().find(|m| m.0.start <= r.start && m.0.end >= r.end).map_or(Mark::Other, |m| m.1)
+    }
+    /// The Pagewright layer this stretch belongs to, if it is one of Pagewright's
+    pub fn layer_name(&self, r: &Range<usize>) -> Option<&str> {
+        self.names.iter().find(|m| m.0.start <= r.start && m.0.end >= r.end).map(|m| m.1.as_str())
     }
     pub fn show_span(&self, n: usize) -> Range<usize> {
         self.shows[n].span.clone()
@@ -226,7 +232,7 @@ impl Page {
     }
 
     fn scan(&mut self, is_image: &dyn Fn(&[u8]) -> bool, label: &dyn Fn(&[u8]) -> Mark) -> Result<()> {
-        let mut open: Vec<(usize, Mark)> = vec![];
+        let mut open: Vec<(usize, Mark, Option<String>)> = vec![];
         let s = std::mem::take(&mut self.src);
         let mut args: Vec<Range<usize>> = vec![];
         let (mut st, mut stack) = (State::default(), vec![]);
@@ -321,14 +327,21 @@ impl Page {
                         self.forms.push(span);
                     }
                 }
-                b"BMC" => open.push((e, Mark::Other)),
+                b"BMC" => open.push((e, Mark::Other, None)),
                 b"BDC" => {
                     let tag = args.first().map(|r| &s[r.clone()]).unwrap_or_default();
                     let p = args.last().map(|r| &s[r.clone()]).unwrap_or_default();
-                    open.push((e, if tag != b"/Artifact" { Mark::Other } else if p.starts_with(b"/") { label(&p[1..]) } else { mark_of(p) }));
+                    let m = if tag != b"/Artifact" { Mark::Other } else if p.starts_with(b"/") { label(&p[1..]) } else { mark_of(p) };
+                    let name = (m == Mark::Ours).then(|| p.windows(9).position(|w| w == b"/PWLayer ").map(|k| {
+                        let r = &p[k + 9..];
+                        let r = r.strip_prefix(b"/").unwrap_or(r);
+                        String::from_utf8_lossy(&r[..r.iter().position(|c| !(c.is_ascii_alphanumeric() || *c == b'-' || *c == b'_')).unwrap_or(r.len())]).into_owned()
+                    })).flatten();
+                    open.push((e, m, name));
                 }
                 b"EMC" => {
-                    if let Some((a, m)) = open.pop().filter(|o| o.1 != Mark::Other) {
+                    if let Some((a, m, name)) = open.pop().filter(|o| o.1 != Mark::Other) {
+                        if let Some(n) = name { self.names.push((a..i, n)); }
                         self.marks.push((a..i, m));
                     }
                 }
@@ -1073,7 +1086,11 @@ pub fn strip(doc: &mut Document, kind: &str) -> Result<bool> {
     let mut had = false;
     // Copied pages can share streams, so remember what was cut from each.
     let mut done: HashMap<ObjectId, (HashSet<Vec<u8>>, bool)> = HashMap::new();
-    for page in doc.get_pages().into_values().collect::<Vec<_>>() {
+    // Only on the pages this one is on here: the same name on pages that came from another file
+    // belongs to that file's own header and stays.
+    let on = crate::tools::layer_pages(doc).remove(kind).flatten();
+    for (n, page) in doc.get_pages().into_iter().map(|(n, id)| (n as usize - 1, id)).collect::<Vec<_>>() {
+        if on.as_ref().is_some_and(|on| !on.contains(&n)) { continue; }
         let list = doc.get_page_contents(page);
         let mut cut = HashSet::new();
         for id in &list {
