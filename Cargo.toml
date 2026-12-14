@@ -1,6 +1,6 @@
 [package]
 name = "pagewright"
-version = "0.8.7"
+version = "0.8.8"
 edition = "2021"
 description = "Offline PDF editor and toolbox"
 license = "MIT"
@@ -67,6 +67,9 @@ x11rb = "0.13"
 lopdf = { path = "vendor/lopdf" }
 # Unchanged, except that it no longer also builds a DLL, which is too big for Windows linkers.
 office2pdf = { path = "vendor/office2pdf" }
+# Places pictures anchored to the left or right margin (Word's leftMargin/rightMargin) there,
+# not in the text area; see HRelativeFrom::LeftMargin.
+docxide-pdf = { path = "vendor/docxide-pdf" }
 # Reports files dragged in on Wayland, which the window library does not.
 smithay-clipboard = { path = "vendor/smithay-clipboard" }
 

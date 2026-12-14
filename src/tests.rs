@@ -1535,3 +1535,17 @@ fn pages_get_new_paper() {
     near(d.page_size(2), (400., 300.));
     assert!(d.resize_pages(&[0], 1., 5., None, crate::content::Fit::Keep).is_err());
 }
+#[test]
+fn word_pictures_in_the_left_margin() {
+    // Made-up letterhead: one picture anchored right within the left margin, one right within the
+    // text area. Both used to land on the right.
+    let _g = lock();
+    let t = crate::tools::Scratch::new().unwrap();
+    let f = t.0.join("m.docx");
+    std::fs::copy(fx("margin-pictures.docx"), &f).unwrap();
+    let p = Pdf::open(&crate::import::by_itself(&f, &t.0).unwrap(), None).unwrap();
+    let w = p.page_size(0).0;
+    let xs: Vec<f64> = p.items(0).unwrap().iter().filter(|i| matches!(i.kind, crate::engine::ItemKind::Image)).map(|i| (i.rect.x0 + i.rect.x1) / 2.).collect();
+    assert_eq!(xs.len(), 2, "{xs:?}");
+    assert!(xs.iter().any(|x| *x < 72.) && xs.iter().any(|x| *x > w / 2.), "{xs:?}");
+}

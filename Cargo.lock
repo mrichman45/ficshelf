@@ -1585,8 +1585,6 @@ dependencies = [
 [[package]]
 name = "docxide-pdf"
 version = "0.23.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ba4c87d92598e8192b6a6747548ac5b3e466bf45088f955a3be1a14f74804822"
 dependencies = [
  "image",
  "log",
@@ -4565,7 +4563,7 @@ dependencies = [
 
 [[package]]
 name = "pagewright"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "ab_glyph",
  "aes",
