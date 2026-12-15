@@ -298,6 +298,9 @@ impl Pdf {
     /// `sure`: where the file labels its headers, trust that and leave other repeated text alone.
     /// `only`: just these pages. `check`: compare every page before and after.
     pub fn strip_margins(&mut self, sure: bool, only: Option<&[usize]>, check: bool, want: &dyn Fn(bool, &str) -> bool, step: &mut dyn FnMut(f64)) -> Result<(usize, usize)> {
+        self.strip_margins_once(sure, only, check, want, step, true)
+    }
+    fn strip_margins_once(&mut self, sure: bool, only: Option<&[usize]>, check: bool, want: &dyn Fn(bool, &str) -> bool, step: &mut dyn FnMut(f64), tidy: bool) -> Result<(usize, usize)> {
         let data = self.save()?;
         self.swap(data)?;
         let mut doc = lopdf::Document::load_mem(&self.data)?;
@@ -315,10 +318,11 @@ impl Pdf {
         let ids = doc.get_pages();
         let mut old = BTreeMap::new();
         let mut left = 0;
+        let mut odd = vec![];
         for (i, bits) in &by {
             let id = ids[&(*i as u32 + 1)];
             // A page Pagewright can't take apart safely keeps what it has.
-            let Ok((page, at, _)) = self.margin_bits(&doc, id, *i, true, &own) else { left += 1; continue };
+            let Ok((page, at, _)) = self.margin_bits(&doc, id, *i, true, &own) else { left += 1; odd.push(*i); continue };
             let mut ch = content::Changes::default();
             for p in bits.iter().flat_map(|b| &b.parts) {
                 match p {
@@ -329,7 +333,14 @@ impl Pdf {
                 }
             }
             let was = doc.get_dictionary(id)?.get(b"Contents")?.clone();
-            match page.rewrite(&mut doc, &at, &ch) { Ok(()) => { old.insert(*i, was); } Err(_) => left += 1 }
+            match page.rewrite(&mut doc, &at, &ch) { Ok(()) => { old.insert(*i, was); } Err(_) => { left += 1; odd.push(*i) } }
+        }
+        // Such pages are first written out again by PDFium in its own plain form, which looks the
+        // same and which Pagewright reads exactly; then everything is looked at once more.
+        if tidy && !odd.is_empty() {
+            drop(doc);
+            for i in &odd { self.tidy_page(*i)?; }
+            return self.strip_margins_once(sure, only, check, want, step, false);
         }
         // Nothing else on a page may look different; if it does, that page goes back to how it was.
         let mut out = vec![];
@@ -348,6 +359,12 @@ impl Pdf {
             if moved >= 12 { bad.push(*i); }
             self.trim_pages(16);
             new.trim_pages(16);
+        }
+        if tidy && !bad.is_empty() {
+            drop(doc);
+            drop(new);
+            for i in &bad { self.tidy_page(*i)?; }
+            return self.strip_margins_once(sure, only, check, want, step, false);
         }
         for i in &bad { doc.get_object_mut(ids[&(*i as u32 + 1)])?.as_dict_mut()?.set("Contents", old[i].clone()); }
         doc.prune_objects();

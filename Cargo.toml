@@ -1,6 +1,6 @@
 [package]
 name = "pagewright"
-version = "0.8.8"
+version = "0.8.9"
 edition = "2021"
 description = "Offline PDF editor and toolbox"
 license = "MIT"

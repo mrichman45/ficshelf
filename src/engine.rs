@@ -825,6 +825,13 @@ impl Pdf {
         })?;
         Ok(had)
     }
+    /// Let PDFium write a page's drawing out again in its own plain form; it looks the same.
+    pub(crate) fn tidy_page(&self, i: usize) -> Result<()> {
+        let p = self.page(i)?;
+        self.commit(p)?;
+        self.close_pages();
+        Ok(())
+    }
     fn commit(&self, p: H) -> Result<()> {
         if unsafe { FPDFPage_GenerateContent(p) } == 0 {
             bail!("The page could not be updated.");

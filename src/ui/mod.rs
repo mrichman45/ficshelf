@@ -1033,7 +1033,8 @@ impl App {
                     if let Some(o) = &e.old {
                         let pages: Vec<usize> = (o.from..o.to + 1).collect();
                         let (n, bad) = x.strip_margins(false, Some(&pages), true, &|t, k| (t, k) == (o.top, o.key.as_str()), &mut crate::busy::at)?;
-                        if n == 0 { anyhow::bail!("This one is part of the page in a way that can’t be changed safely."); }
+                        if n == 0 && bad > 0 { anyhow::bail!("{} could not be changed without altering the rest of the page, so {} left as before.", if bad == 1 { "Its page" } else { "Its pages" }, if bad == 1 { "it was" } else { "they were" }); }
+                        if n == 0 { anyhow::bail!("It is no longer on pages {}-{} in the same way. Close this panel and open it again to search anew.", o.from + 1, o.to + 1); }
                         left = bad;
                         if off { return Ok(()); }
                     }

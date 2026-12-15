@@ -1549,3 +1549,55 @@ fn word_pictures_in_the_left_margin() {
     assert_eq!(xs.len(), 2, "{xs:?}");
     assert!(xs.iter().any(|x| *x < 72.) && xs.iter().any(|x| *x > w / 2.), "{xs:?}");
 }
+#[test]
+fn every_found_footer_can_be_updated() {
+    let _g = lock();
+    // Made-up packet: exhibits of 1 to 5 pages, red 18 pt footers, plus pages brought in
+    // from another file that carry that file's own Pagewright footer.
+    let mut d = Pdf::new().unwrap();
+    let red = Style { size: 18., color: [255, 0, 0], ..Default::default() };
+    let lens = [1usize, 3, 1, 5, 2, 1, 4, 2, 1, 3, 1, 2, 5, 1, 2];
+    let mut n = 0;
+    for (e, len) in lens.iter().enumerate() {
+        for k in 0..*len {
+            d.insert_blank(n, 612., 792.).unwrap();
+            d.add_text(n, crate::geom::pt(60., 300.), &format!("Body {n}"), &Style::default()).unwrap();
+            d.add_text(n, crate::geom::pt(280., 40.), &format!("{} - {}", (b'A' + e as u8) as char, k + 1), &red).unwrap();
+            n += 1;
+        }
+    }
+    let mut other = Pdf::new().unwrap();
+    for i in 0..3 { other.insert_blank(i, 612., 792.).unwrap(); other.add_text(i, crate::geom::pt(60., 300.), "Other", &Style::default()).unwrap(); }
+    let mut o = tools::defaults(tools::find("header").unwrap());
+    o.insert("bc".into(), "Z - <<1>>".into());
+    tools::set_layer(&mut other, "header", "o", Some(&o)).unwrap();
+    let other = Pdf::load(std::sync::Arc::new(other.save().unwrap()), None).unwrap();
+    d.import(&other, &[0, 1, 2], n).unwrap();
+    let mut d = Pdf::load(std::sync::Arc::new(d.save().unwrap()), None).unwrap();
+    let found = d.margins().unwrap();
+    // Pages PDFium has written out again are found and changed just the same.
+    for i in (0..d.page_count()).step_by(2) { d.tidy_page(i).unwrap(); }
+    let mut d = Pdf::load(std::sync::Arc::new(d.save().unwrap()), None).unwrap();
+    let again = d.margins().unwrap();
+    assert_eq!(found.iter().map(|f| (&f.key, f.from, f.to)).collect::<Vec<_>>(), again.iter().map(|f| (&f.key, f.from, f.to)).collect::<Vec<_>>());
+    assert_eq!(found.iter().filter(|f| f.code.contains(" - ")).count(), lens.len() + 1, "{:?}", found.iter().map(|f| &f.code).collect::<Vec<_>>());
+    for f in found.iter().filter(|f| f.code.contains(" - ")) {
+        let pages: Vec<usize> = (f.from..f.to + 1).collect();
+        let (did, left) = d.strip_margins(false, Some(&pages), true, &|t, k| (t, k) == (f.top, f.key.as_str()), &mut |_| {}).unwrap();
+        assert_eq!((did, left), (pages.len(), 0), "{}", f.code);
+        for p in &pages { let t = d.text(*p).unwrap(); assert!(t.contains("Body") || t.contains("Other"), "{t}"); }
+    }
+    for p in 0..d.page_count() { assert!(!d.text(p).unwrap().contains(" - "), "page {p}"); }
+}
+#[test]
+fn tidied_pages_look_and_read_the_same() {
+    let _g = lock();
+    let d = basic();
+    let before: Vec<String> = (0..d.page_count()).map(|i| d.text(i).unwrap()).collect();
+    let a = d.render(0, 1., false, false).unwrap();
+    d.tidy_page(0).unwrap();
+    let d = Pdf::load(std::sync::Arc::new(d.save().unwrap()), None).unwrap();
+    assert_eq!(before[0], d.text(0).unwrap());
+    let b = d.render(0, 1., false, false).unwrap();
+    assert!(a.enumerate_pixels().filter(|(x, y, p)| (0..3).any(|c| p[c].abs_diff(b.get_pixel(*x, *y)[c]) > 48)).count() < 12);
+}
