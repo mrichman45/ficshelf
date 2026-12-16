@@ -306,7 +306,15 @@ impl Pdf {
         let mut doc = lopdf::Document::load_mem(&self.data)?;
         let all: Vec<usize> = only.map_or_else(|| (0..self.page_count()).collect(), |o| o.to_vec());
         let mut by: BTreeMap<usize, Vec<Bit>> = BTreeMap::new();
-        let found = self.margin_scan(&doc, &all, !sure, false, &mut |f| step(f * 0.4));
+        let mut found = self.margin_scan(&doc, &all, true, false, &mut |f| step(f * 0.4));
+        if sure {
+            // A one-page "E - 1" goes too, but only in a packet whose other exhibits are stamped the same way.
+            let mut count: HashMap<(bool, &str), usize> = HashMap::new();
+            for b in &found { *count.entry((b.top, b.key.as_str())).or_default() += 1; }
+            let packet: HashSet<bool> = count.iter().filter(|(k, n)| **n >= 2 && k.1.ends_with("-#")).map(|(k, _)| k.0).collect();
+            let lone: HashSet<(bool, String)> = count.iter().filter(|(k, n)| **n == 1 && k.1.ends_with("-#") && !packet.contains(&k.0)).map(|(k, _)| (k.0, k.1.to_string())).collect();
+            found.retain(|b| !lone.contains(&(b.top, b.key.clone())));
+        }
         let own = crate::tools::layer_pages(&doc);
         let labeled = sure && found.iter().any(|b| b.marked && b.key != " ");
         for b in found {

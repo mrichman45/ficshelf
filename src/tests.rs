@@ -1507,6 +1507,13 @@ fn exhibit_footers_are_told_from_tables() {
     // The batch tool leaves amounts alone as well.
     d.strip_margins(true, None, true, &|_, _| true, &mut |_| {}).unwrap();
     assert!(d.text(9).unwrap().contains("$17.35") && !d.text(9).unwrap().contains("4 -"));
+    // In a packet, a one-page exhibit's footer goes as well...
+    assert!(!d.text(0).unwrap().contains("A - 1"), "{}", d.text(0).unwrap());
+    // ...but one lone line like that in an ordinary file stays.
+    let mut e = basic();
+    e.add_text(2, crate::geom::pt(290., 740.), "Table - 1", &st).unwrap();
+    e.strip_margins(true, None, true, &|_, _| true, &mut |_| {}).unwrap();
+    assert!(e.text(2).unwrap().contains("Table - 1"));
 }
 #[test]
 fn pages_get_new_paper() {
@@ -1600,4 +1607,46 @@ fn tidied_pages_look_and_read_the_same() {
     assert_eq!(before[0], d.text(0).unwrap());
     let b = d.render(0, 1., false, false).unwrap();
     assert!(a.enumerate_pixels().filter(|(x, y, p)| (0..3).any(|c| p[c].abs_diff(b.get_pixel(*x, *y)[c]) > 48)).count() < 12);
+}
+/// Heavy: `PW_STRESS=/path/packet.pdf cargo test --release -- --ignored stress_packet --nocapture`
+#[test]
+#[ignore]
+fn stress_packet() {
+    let _g = lock();
+    let path = std::env::var("PW_STRESS").unwrap();
+    let mut d = Pdf::load(std::sync::Arc::new(std::fs::read(&path).unwrap()), None).unwrap();
+    let t = std::time::Instant::now();
+    let found = d.margins().unwrap();
+    eprintln!("find: {} in {:.1} s", found.len(), t.elapsed().as_secs_f64());
+    let ex: Vec<_> = found.iter().filter(|f| !f.top && f.code.contains(" - <<1>>") || f.code.ends_with(" - 1")).cloned().collect();
+    let (mut worst, all) = (0f64, std::time::Instant::now());
+    for (k, f) in ex.iter().enumerate() {
+        let t = std::time::Instant::now();
+        let pages: Vec<usize> = (f.from..f.to + 1).collect();
+        let (n, left) = d.strip_margins(false, Some(&pages), true, &|t, key| (t, key) == (f.top, f.key.as_str()), &mut |_| {}).unwrap();
+        assert_eq!((n, left), (pages.len(), 0), "{}", f.code);
+        let mut o = tools::defaults(tools::find("header").unwrap());
+        let name = f.code.split(" - ").next().unwrap();
+        o.insert("bc".into(), format!("{name} - <<1>>"));
+        o.insert("pages".into(), format!("{}-{}", f.from + 1, f.to + 1));
+        o.insert("color".into(), "#ff0000".into());
+        o.insert("size".into(), "18".into());
+        let slot = tools::free_slot("header", &tools::layers(&d.save().unwrap(), "header"));
+        tools::set_layer(&mut d, &slot, "packet", Some(&o)).unwrap();
+        let s = t.elapsed().as_secs_f64();
+        worst = worst.max(s);
+        if k % 20 == 0 { eprintln!("update {k}: {name} {s:.2} s"); }
+    }
+    eprintln!("updated {} exhibits in {:.1} s, slowest {:.2} s", ex.len(), all.elapsed().as_secs_f64(), worst);
+    let t = std::time::Instant::now();
+    let again = d.margins().unwrap();
+    eprintln!("find again: {} left in {:.1} s: {:?}", again.len(), t.elapsed().as_secs_f64(), again.iter().map(|f| &f.code).collect::<Vec<_>>());
+    std::fs::write(format!("{path}.updated.pdf"), d.save().unwrap()).unwrap();
+    // Take ten of them off again.
+    let t = std::time::Instant::now();
+    for slot in tools::layers(&d.save().unwrap(), "header").iter().take(10).map(|l| l.0.clone()) { tools::set_layer(&mut d, &slot, "packet", None).unwrap(); }
+    eprintln!("removed 10 own in {:.1} s", t.elapsed().as_secs_f64());
+    std::fs::write(format!("{path}.removed10.pdf"), d.save().unwrap()).unwrap();
+    let hwm = std::fs::read_to_string("/proc/self/status").unwrap().lines().find(|l| l.starts_with("VmHWM")).unwrap().to_string();
+    eprintln!("{hwm}");
 }

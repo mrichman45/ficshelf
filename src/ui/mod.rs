@@ -972,7 +972,20 @@ impl App {
             });
         });
         p.t.range_box(ctx);
-        if let Some(e) = go_to { p.turn_to(e); }
+        if let Some(e) = go_to {
+            // Show a page it is on, so the preview can be seen.
+            let r = e.range.trim();
+            let span = match &e.old {
+                Some(f) => Some((f.from, f.to)),
+                None if !r.is_empty() => {
+                    let end = if r.ends_with('-') { None } else { r.rsplit(|c: char| !c.is_ascii_digit()).find(|s| !s.is_empty()).and_then(|s| s.parse::<usize>().ok()) };
+                    Some((e.from, end.map_or(usize::MAX, |n| n.saturating_sub(1))))
+                }
+                None => None,
+            };
+            if let (Some((a, b)), Some(d)) = (span, self.by_id(p.doc)) { if !(a..=b).contains(&d.page) { d.go(a); } }
+            p.turn_to(e);
+        }
         let mut look = false;
         let opts = p.t.opts.clone();
         if let Some(d) = self.by_id(p.doc) {
