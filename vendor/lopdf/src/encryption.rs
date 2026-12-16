@@ -658,6 +658,13 @@ impl EncryptionState {
 
                 filter.set(b"Type", Object::Name(b"CryptFilter".to_vec()));
                 filter.set(b"CFM", Object::Name(crypt_filter.method().to_vec()));
+                // Some readers (Poppler, so Okular and Evince) need the key length spelled out.
+                match crypt_filter.method() {
+                    b"AESV3" => filter.set(b"Length", Object::Integer(32)),
+                    b"AESV2" => filter.set(b"Length", Object::Integer(16)),
+                    _ => {}
+                }
+                filter.set(b"AuthEvent", Object::Name(b"DocOpen".to_vec()));
 
                 filters.set(name.to_vec(), Object::Dictionary(filter));
             }

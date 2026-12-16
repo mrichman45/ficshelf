@@ -273,7 +273,7 @@ fn corpus() {
         let harm = before.enumerate_pixels().filter(|(x, y, p)| !Rect::new(0., 0., 120., 26.).contains(pt(*x as f64 / 1.5, *y as f64 / 1.5)) && p.0.iter().zip(ar.get_pixel(*x, *y).0).any(|(m, n)| m.abs_diff(n) > 24)).count();
         if harm > 0 { println!("{f:?}: ADDING disturbed {harm} pixels"); ar.save(format!("/tmp/d_add_{}.png", f.file_stem().unwrap().to_string_lossy())).unwrap(); }
         if again(&a).text(0).unwrap().matches("Aё").count() != 1 { println!("{f:?}: added text is missing"); }
-        let fl = again(&a);
+        let mut fl = again(&a);
         fl.flatten().unwrap();
         let fr = again(&fl).render(0, 1.5, true, false).unwrap();
         let harm = ar.enumerate_pixels().filter(|(x, y, p)| p.0.iter().zip(fr.get_pixel(*x, *y).0).any(|(m, n)| m.abs_diff(n) > 60)).count();
@@ -1649,4 +1649,42 @@ fn stress_packet() {
     std::fs::write(format!("{path}.removed10.pdf"), d.save().unwrap()).unwrap();
     let hwm = std::fs::read_to_string("/proc/self/status").unwrap().lines().find(|l| l.starts_with("VmHWM")).unwrap().to_string();
     eprintln!("{hwm}");
+}
+#[test]
+fn locked_files_name_their_key_length() {
+    let _g = lock();
+    // Poppler (Okular, Evince) can't open AES-256 files whose crypt filter leaves out /Length.
+    let v = surgery::lock(&basic().save().unwrap(), "pw1", "pw1", lopdf::Permissions::all()).unwrap();
+    let at = v.windows(10).position(|w| w == b"/CFM/AESV3").expect("crypt filter");
+    let near = String::from_utf8_lossy(&v[at.saturating_sub(80)..at + 80]).into_owned();
+    assert!(near.contains("/Length 32"), "{near}");
+}
+#[test]
+fn a_page_with_only_a_stamp_is_not_blank() {
+    let _g = lock();
+    let mut d = Pdf::new().unwrap();
+    for i in 0..3 { d.insert_blank(i, 612., 792.).unwrap(); }
+    d.add_text(1, crate::geom::pt(290., 770.), "D - 1", &Style::default()).unwrap();
+    assert_eq!(crate::more::blanks(&d, true, &mut |_| {}).unwrap(), vec![0, 2]);
+}
+#[test]
+fn flatten_draws_answers_that_have_no_picture() {
+    let _g = lock();
+    // A filled form some programs write: the answer is stored, but not drawn, and NeedAppearances asks readers to draw it.
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] /NeedAppearances true /DA (/Helv 12 Tf 0 g) /DR << /Font << /Helv 5 0 R >> >> >> >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots [4 0 R] >>",
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (who) /V (Made Up Answer) /Rect [100 600 400 630] /P 3 0 R /DA (/Helv 12 Tf 0 g) >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ];
+    let mut v = b"%PDF-1.7\n".to_vec();
+    let mut at = vec![];
+    for (i, o) in objs.iter().enumerate() { at.push(v.len()); v.extend(format!("{} 0 obj\n{o}\nendobj\n", i + 1).bytes()); }
+    let x = v.len();
+    v.extend(format!("xref\n0 6\n0000000000 65535 f \n{}trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n", at.iter().map(|a| format!("{a:010} 00000 n \n")).collect::<String>()).bytes());
+    let mut d = Pdf::load(std::sync::Arc::new(v), None).unwrap();
+    d.flatten().unwrap();
+    let d = Pdf::load(std::sync::Arc::new(d.save().unwrap()), None).unwrap();
+    assert!(d.text(0).unwrap().contains("Made Up Answer"), "{}", d.text(0).unwrap());
 }

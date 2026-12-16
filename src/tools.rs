@@ -864,7 +864,10 @@ pub fn run(id: &str, inputs: &[PathBuf], out: Option<&Path>, o: &BTreeMap<String
                 }
                 "pdfa" => {
                     d.flatten()?;
-                    done.push((format!("{name} PDFA"), "pdf", archive(&d.save()?, &name)?));
+                    // PDF/A allows no scripts and, in part 2, no attached files of other kinds.
+                    let (v, did) = crate::more::sanitize(&d.save()?, false)?;
+                    if !did.is_empty() { notes.push(format!("Not allowed in PDF/A, so removed: {}.", did.join(", "))); }
+                    done.push((format!("{name} PDFA"), "pdf", archive(&v, &name)?));
                     notes.push("Made as PDF/A-2b, which keeps the look of every page. Form fields and comments became part of the page.".into());
                 }
                 "certsign" => {
@@ -1200,7 +1203,9 @@ pub fn chains(t: &Tool) -> bool {
 }
 fn press(d: &Pdf, title: &str) -> Result<Vec<u8>> {
     let t = Scratch::new()?;
-    let mut doc = lopdf::Document::load_mem(&d.save()?)?;
+    // PDF/X allows no scripts, actions or attached files.
+    let (clean, _) = crate::more::sanitize(&d.save()?, false)?;
+    let mut doc = lopdf::Document::load_mem(&clean)?;
     for id in doc.get_pages().into_values().collect::<Vec<_>>() {
         doc.get_object_mut(id)?.as_dict_mut()?.remove(b"Annots");
     }

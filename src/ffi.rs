@@ -237,6 +237,7 @@ api! {
     FORM_OnChar(f: H, p: H, ch: c_int, m: c_int) -> c_int;
     FORM_ForceToKillFocus(f: H) -> c_int;
     FORM_GetFocusedAnnot(f: H, page: *mut c_int, a: *mut H) -> c_int;
+    FPDFAnnot_GetFormFieldType(f: H, a: H) -> c_int;
     FORM_SetFocusedAnnot(f: H, a: H) -> c_int;
     FORM_SelectAllText(f: H, p: H) -> c_int;
     FORM_ReplaceSelection(f: H, p: H, t: *const u16);

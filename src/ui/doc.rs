@@ -1338,7 +1338,7 @@ impl DocView {
                     self.sel = Some(Sel::Item(i, it));
                     self.drag = Some(Drag::Move(from, at));
                 }
-            } else if m == Mode::Select && !self.read_only && self.pdf.field_at(i, from) {
+            } else if m == Mode::Select && !self.read_only && (self.pdf.field_at(i, from) || self.pdf.over_open_list(i, from)) {
                 self.form_page = Some(i);
                 self.pdf.form_mouse(i, from, 0);
                 self.pdf.form_mouse(i, from, 1);
@@ -1356,7 +1356,7 @@ impl DocView {
             let icon = match m {
                 Mode::Select => {
                     let over_sel = self.sel.as_ref().is_some_and(|s| s.page() == i && s.rect().contains(at));
-                    if self.pdf.field_at(i, at) {
+                    if self.pdf.field_at(i, at) || self.pdf.over_open_list(i, at) {
                         self.pdf.form_mouse(i, at, 0);
                         CursorIcon::PointingHand
                     } else if over_sel {
@@ -1416,7 +1416,7 @@ impl DocView {
             match m {
                 Mode::Select => {
                     self.sel = None;
-                    if !self.read_only && self.pdf.field_at(i, at) {
+                    if !self.read_only && (self.pdf.field_at(i, at) || self.pdf.over_open_list(i, at)) {
                         self.form_page = Some(i);
                         (0..3).for_each(|w| self.pdf.form_mouse(i, at, w));
                         let date = self.get_annots(i).iter().find(|a| a.subtype == AN_WIDGET && a.rect.contains(at)).map(|a| a.index);

@@ -1704,7 +1704,7 @@ impl Pdf {
         let d = Pdf::new()?;
         if self.has_form() {
             // The same page twice: keep the answers as plain text.
-            let c = Pdf::load(Arc::new(self.save()?), None)?;
+            let mut c = Pdf::load(Arc::new(self.save()?), None)?;
             c.settle_form()?;
             d.import(&c, pages, 0)?;
             return d.save();
@@ -1724,7 +1724,9 @@ impl Pdf {
         Ok(())
     }
     /// Burn annotations and form fields into the page.
-    pub fn flatten(&self) -> Result<()> {
+    pub fn flatten(&mut self) -> Result<()> {
+        // With the form layer on, PDFium draws answers that have no picture of their own yet.
+        self.enable_form();
         for i in 0..self.page_count() {
             if unsafe { FPDFPage_Flatten(self.page(i)?, 0) } == 0 {
                 bail!("Page {} could not be flattened.", i + 1);
@@ -1845,7 +1847,7 @@ impl Pdf {
         })
     }
     /// Copying pages between files leaves the form machinery behind, so burn answers in first.
-    pub fn settle_form(&self) -> Result<bool> {
+    pub fn settle_form(&mut self) -> Result<bool> {
         if !self.has_form() {
             return Ok(false);
         }
@@ -1970,6 +1972,21 @@ impl Pdf {
         let (Some(f), Ok(m), Ok(p)) = (&self.form, self.view_matrix(i), self.page(i)) else { return false };
         let q = m.inv().apply(at);
         unsafe { FPDFPage_HasFormFieldAtPoint(f.h, p, q.x, q.y) >= 0 }
+    }
+    /// Over the open list of a dropdown that has the focus, which hangs outside its box.
+    pub fn over_open_list(&self, i: usize, at: Pt) -> bool {
+        let (Some(f), Ok(m)) = (&self.form, self.view_matrix(i)) else { return false };
+        let (mut page, mut a) = (-1, null_mut());
+        unsafe {
+            if FORM_GetFocusedAnnot(f.h, &mut page, &mut a) == 0 || a.is_null() { return false; }
+            let mut r = RectF::default();
+            let ok = page as usize == i && FPDFAnnot_GetFormFieldType(f.h, a) == 4 && FPDFAnnot_GetRect(a, &mut r) != 0;
+            FPDFPage_CloseAnnot(a);
+            if !ok { return false; }
+            let q = m.inv().apply(at);
+            let (x0, x1) = (r.left.min(r.right) as f64, r.left.max(r.right) as f64);
+            q.x >= x0 - 2. && q.x <= x1 + 2.
+        }
     }
     /// what: 0 move, 1 press, 2 release
     pub fn form_mouse(&self, i: usize, at: Pt, what: u8) {

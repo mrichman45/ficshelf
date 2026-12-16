@@ -943,7 +943,11 @@ pub fn attachments(doc: &Document) -> Vec<(String, Vec<u8>)> {
 fn store_files(doc: &mut Document, mut v: Vec<(String, Object)>) -> Result<()> {
     v.sort_by(|a, b| a.0.cmp(&b.0));
     let names = catalog_part(doc, "Names", Dictionary::new())?;
-    let list: Vec<Object> = v.into_iter().flat_map(|(k, o)| [text(&k), o]).collect();
+    // Each file description is kept as its own object, which is what most readers expect.
+    let list: Vec<Object> = v.into_iter().flat_map(|(k, o)| {
+        let o = if matches!(o, Object::Dictionary(_)) { Object::Reference(doc.add_object(o)) } else { o };
+        [text(&k), o]
+    }).collect();
     doc.get_object_mut(names)?.as_dict_mut()?.set("EmbeddedFiles", dictionary! { "Names" => list });
     Ok(())
 }

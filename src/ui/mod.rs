@@ -1801,7 +1801,7 @@ impl App {
         let mut my_stamp = None;
         ui.horizontal_wrapped(|ui| {
             ui.set_min_height(30.);
-            let hint = |ui: &mut Ui, s: &str| { ui.label(RichText::new(s).color(theme::muted(ui))); };
+            let hint = |ui: &mut Ui, s: &str| { ui.add(egui::Label::new(RichText::new(s).color(theme::muted(ui))).truncate()); };
             if d.read_only { hint(ui, "Read only: the author restricted changes. Use Unlock PDF on the Home tab with the owner password to edit it."); return; }
             if d.grid {
                 let t = d.target_pages();
@@ -1815,7 +1815,7 @@ impl App {
                 if d.pasteable > 0 && b(ui, ic::CLIPBOARD, "Paste") { acts.push(Act::Pages(PageJob::Paste(t[n - 1] + 1))); }
                 if b(ui, ic::PLUS, "Blank Page") { let s = d.sizes[t[n - 1]]; let at = t[n - 1] + 1; msg = Some(d.pages_op(|p| p.insert_blank(at, s.0, s.1))); }
                 if b(ui, ic::FILE_PLUS, "Insert File") { want = Some(Pick::InsertPdf); }
-                hint(ui, &format!("{n} selected. Drag to reorder, or onto another PDF’s tab to copy there."));
+                hint(ui, &format!("{n} selected. Drag to reorder, or onto another file’s tab to copy there."));
                 return;
             }
             let text_style = |ui: &mut Ui, s: &mut Style| {

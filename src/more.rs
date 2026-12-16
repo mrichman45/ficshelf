@@ -46,6 +46,11 @@ pub fn blanks(d: &Pdf, specks: bool, step: &mut dyn FnMut(f64)) -> Result<Vec<us
     let mut out = vec![];
     for i in 0..n {
         step(i as f64 / n as f64);
+        // A page with real words on it, even just a stamped "D - 1", is not blank.
+        if d.text(i).is_ok_and(|t| t.chars().any(|c| !c.is_whitespace())) {
+            d.trim_pages(8);
+            continue;
+        }
         let s = d.page_size(i);
         let img = d.render(i, 700. / s.0.max(s.1), true, false)?;
         let (w, h) = img.dimensions();
@@ -58,7 +63,28 @@ pub fn blanks(d: &Pdf, specks: bool, step: &mut dyn FnMut(f64)) -> Result<Vec<us
         v.sort_unstable();
         let paper = v[v.len() / 2];
         let tol = if specks { 60 } else { 6 };
-        let ink = v.iter().filter(|l| l.abs_diff(paper) > tol).count();
+        let ink = if specks {
+            // Dust: on a scan, specks of a few dots on their own don't count.
+            let mut mask: Vec<bool> = img.enumerate_pixels().map(|(x, y, p)| inside(x, y) && lum(p).abs_diff(paper) > tol).collect();
+            let mut count = 0;
+            for start in 0..mask.len() {
+                if !mask[start] { continue; }
+                mask[start] = false;
+                let (mut todo, mut size) = (vec![start], 0);
+                while let Some(k) = todo.pop() {
+                    size += 1;
+                    let (x, y) = ((k as u32 % w) as i64, (k as u32 / w) as i64);
+                    for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                        let (nx, ny) = (x + dx, y + dy);
+                        if nx < 0 || ny < 0 || nx >= w as i64 || ny >= h as i64 { continue; }
+                        let j = (ny * w as i64 + nx) as usize;
+                        if mask[j] { mask[j] = false; todo.push(j); }
+                    }
+                }
+                if size > 4 { count += size; }
+            }
+            count
+        } else { v.iter().filter(|l| l.abs_diff(paper) > tol).count() };
         if paper > 150 && ink as f64 <= if specks { v.len() as f64 * 0.0004 } else { 0. } {
             out.push(i);
         }
