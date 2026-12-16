@@ -5466,6 +5466,10 @@ async function openEpub(book) {
       notes.range = null;
       notes.list = [];
       $("#view-reader").classList.remove("kind-epub");
+      // epub.js 0.3.93 removes "orientationChange" (wrong case), so its
+      // window listener, and the view manager it holds, outlive every book.
+      const stage = rendition.manager?.stage;
+      if (stage?.orientationChangeFunc) window.removeEventListener("orientationchange", stage.orientationChangeFunc, false);
       rendition.destroy();
       epub.destroy();
     },
@@ -5473,6 +5477,9 @@ async function openEpub(book) {
 
   // Locations cost a pass over the whole book, so they are generated in the
   // background and never awaited; page numbers appear when they are ready.
+  // epub.js waits 100 ms after every section by default: 133 s for a
+  // Bible split into 1,334 chapter files. 1 ms still yields between sections.
+  epub.locations.pause = 1;
   epub.ready
     .then(() => epub.locations.generate(1600))
     .then(() => {
