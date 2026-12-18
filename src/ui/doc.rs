@@ -333,6 +333,8 @@ pub struct DocView {
     thumb_follow: Option<usize>,
     thumb_seen: [(f32, f32); 2],
     grid_cols: usize,
+    /// Arrow-key scrolling still to hand to the page view.
+    nudge: f32,
     thumb_boxes: Vec<(usize, egui::Rect)>,
     pub side: Side,
     pub outline: Vec<Outline>,
@@ -374,7 +376,7 @@ impl DocView {
             password: password.filter(|_| encrypted),
             offset: Vec2::ZERO, jump: None, page: 0, goto: None, tex: HashMap::new(), stale: BTreeSet::new(), zoomed_at: 0., thumbs: HashMap::new(), chars: HashMap::new(),
             items: HashMap::new(), annots: HashMap::new(), text_sel: None, sel: None, drag: None, typing: None, redactions: BTreeMap::new(), search: Search::default(),
-            paste_tag: String::new(), picked: BTreeSet::new(), page_drag: None, on_thumbs: false, hard: 0, push_down: true, poly: None, ask_date: false, thumb: 128., answers: Default::default(), press: None, said: vec![], top: (0, 0.), led: (0, 0.), pasteable: 0, guests: 0, ghost: None, pic: None, calc: None, file_over: None, thumb_area: None, thumb_follow: None, thumb_seen: [(0., 0.); 2], grid_cols: 1, thumb_boxes: vec![], side: Side::Pages, outline, grid: false, keys_on: true, form_page: None, two_up: false, paper: Paper::White, present: false, signed, measure: None, paras: HashMap::new(), comments: vec![], comments_at: 0,
+            paste_tag: String::new(), picked: BTreeSet::new(), page_drag: None, on_thumbs: false, hard: 0, push_down: true, poly: None, ask_date: false, thumb: 128., answers: Default::default(), press: None, said: vec![], top: (0, 0.), led: (0, 0.), pasteable: 0, guests: 0, ghost: None, pic: None, calc: None, file_over: None, thumb_area: None, thumb_follow: None, thumb_seen: [(0., 0.); 2], grid_cols: 1, nudge: 0., thumb_boxes: vec![], side: Side::Pages, outline, grid: false, keys_on: true, form_page: None, two_up: false, paper: Paper::White, present: false, signed, measure: None, paras: HashMap::new(), comments: vec![], comments_at: 0,
         };
         d.measure();
         Ok(d)
@@ -935,6 +937,10 @@ impl DocView {
             area = area.scroll_offset(j.max(Vec2::ZERO));
         }
         let res = area.show_viewport(ui, |ui, view| {
+            if self.nudge != 0. {
+                ui.scroll_with_delta(vec2(0., -self.nudge));
+                self.nudge = 0.;
+            }
             let (full, resp) = ui.allocate_exact_size(total, Sense::click_and_drag());
             let origin = full.min;
             let place = |i: usize, sizes: &[(f64, f64)]| {
@@ -1068,7 +1074,9 @@ impl DocView {
     }
     fn arrow(&mut self, ui: &Ui, k: Key) {
         let fwd = matches!(k, Key::ArrowDown | Key::ArrowRight);
-        let thumbs = self.on_thumbs || self.grid;
+        // Page by page in Organize, or over the page pictures at the side after clicking one.
+        let over_side = ui.input(|i| i.pointer.hover_pos()).zip(self.thumb_area).is_some_and(|(p, (r, big))| !big && r.contains(p));
+        let thumbs = self.grid || (self.on_thumbs && over_side);
         if thumbs || matches!(k, Key::ArrowLeft | Key::ArrowRight) {
             let at = if self.grid { self.picked.last().copied().unwrap_or(self.page) } else { self.page };
             // In Organize, Up and Down go a whole row.
@@ -1079,7 +1087,9 @@ impl DocView {
             self.go(to);
             ui.ctx().request_repaint();
         } else {
-            self.jump = Some(self.offset + vec2(0., if fwd { 60. } else { -60. }));
+            // Smoothly, like the mouse wheel; held down, the key's repeats keep it going.
+            self.nudge += if fwd { 50. } else { -50. };
+            ui.ctx().request_repaint();
         }
     }
     /// Arrow keys while organizing, where the page view isn't drawn.
