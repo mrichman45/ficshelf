@@ -168,6 +168,9 @@ pub struct Pdf {
     fonts: RefCell<HashMap<(Family, bool, bool, bool), H>>,
     /// Lines in other writing systems, each with its own font
     lines: RefCell<HashMap<(String, Family, bool, bool), (H, Vec<u32>)>>,
+    /// After pages were added, removed or moved: the page count before, and for each page now,
+    /// where it was (None for a new page). Saving moves Pagewright's header and footer ranges along.
+    order: RefCell<Option<(usize, Vec<Option<usize>>)>>,
 }
 
 pub const FONT_DATA: [&[u8]; 12] = [
@@ -239,7 +242,7 @@ pub const ERR_RESTRICTED: &str =
 
 impl Pdf {
     fn wrap(doc: H, data: Arc<Vec<u8>>) -> Pdf {
-        Pdf { doc, data, pages: Box::default(), form: None, grown: 0., fonts: Default::default(), lines: Default::default() }
+        Pdf { doc, data, pages: Box::default(), form: None, grown: 0., fonts: Default::default(), lines: Default::default(), order: Default::default() }
     }
     pub fn new() -> Result<Pdf> {
         init().map_err(|e| anyhow!(e))?;
@@ -304,7 +307,23 @@ impl Pdf {
         if unsafe { FPDF_SaveAsCopy(self.doc, &mut w, flags) } == 0 {
             bail!("Could not write the PDF.");
         }
+        if let Some((n, now)) = &*self.order.borrow() {
+            let moved = *n != now.len() || now.iter().enumerate().any(|(i, o)| *o != Some(i));
+            if moved && memchr::memmem::find(&w.out, b"PagewrightLayers").is_some() && !self.is_encrypted() {
+                let mut doc = lopdf::Document::load_mem(&w.out)?;
+                crate::tools::move_layer_pages(&mut doc, *n, now)?;
+                let mut v = vec![];
+                doc.save_to(&mut v)?;
+                return Ok(v);
+            }
+        }
         Ok(w.out)
+    }
+    fn reorder(&self, f: impl FnOnce(&mut Vec<Option<usize>>)) {
+        let mut o = self.order.borrow_mut();
+        let n = self.page_count();
+        let (_, now) = o.get_or_insert_with(|| (n, (0..n).map(Some).collect()));
+        f(now);
     }
     pub fn page_count(&self) -> usize {
         unsafe { FPDF_GetPageCount(self.doc).max(0) as usize }
@@ -1642,6 +1661,7 @@ impl Pdf {
             bail!("A PDF needs at least one page.");
         }
         self.close_pages();
+        self.reorder(|now| v.iter().rev().for_each(|i| { if *i < now.len() { now.remove(*i); } }));
         v.iter().rev().for_each(|i| unsafe { FPDFPage_Delete(self.doc, *i as c_int) });
         Ok(())
     }
@@ -1652,6 +1672,15 @@ impl Pdf {
         if unsafe { FPDF_MovePages(self.doc, v.as_ptr(), v.len() as _, dest as c_int) } == 0 {
             bail!("Those pages could not be moved.");
         }
+        self.reorder(|now| {
+            let taken: Vec<_> = pages.iter().filter_map(|p| now.get(*p).copied()).collect();
+            let mut gone: Vec<usize> = pages.to_vec();
+            gone.sort_unstable();
+            gone.dedup();
+            gone.iter().rev().for_each(|p| { if *p < now.len() { now.remove(*p); } });
+            let at = dest.min(now.len());
+            now.splice(at..at, taken);
+        });
         Ok(())
     }
     pub fn insert_blank(&self, at: usize, w: f64, h: f64) -> Result<()> {
@@ -1660,6 +1689,7 @@ impl Pdf {
         if p.is_null() {
             bail!("Could not add a page.");
         }
+        self.reorder(|now| now.insert(at.min(now.len()), None));
         unsafe {
             FPDFPage_GenerateContent(p);
             FPDF_ClosePage(p)
@@ -1672,6 +1702,7 @@ impl Pdf {
         if unsafe { FPDF_ImportPagesByIndex(self.doc, src.doc, v.as_ptr(), v.len() as _, at as c_int) } == 0 {
             bail!("Those pages could not be copied.");
         }
+        self.reorder(|now| { let at = at.min(now.len()); now.splice(at..at, std::iter::repeat_n(None, v.len())); });
         Ok(())
     }
     /// Like `import` for all of `src`, but form fields, links, layers and (with a title)
@@ -1679,7 +1710,13 @@ impl Pdf {
     pub fn join(&mut self, src: &Pdf, at: usize, title: Option<&str>) -> Result<()> {
         src.form_blur();
         let other = lopdf::Document::load_mem(&src.save()?)?;
+        let added = other.get_pages().len();
         self.restructure(|doc| {
+            // Pagewright's own header and footer ranges move along with the pages after `at`.
+            let n = doc.get_pages().len();
+            let at = at.min(n);
+            let now: Vec<Option<usize>> = (0..at).map(Some).chain(std::iter::repeat_n(None, added)).chain((at..n).map(Some)).collect();
+            crate::tools::move_layer_pages(doc, n, &now)?;
             crate::merge::graft_pages(doc, other, at, title)?;
             doc.prune_objects();
             Ok(())

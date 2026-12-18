@@ -1688,3 +1688,34 @@ fn flatten_draws_answers_that_have_no_picture() {
     let d = Pdf::load(std::sync::Arc::new(d.save().unwrap()), None).unwrap();
     assert!(d.text(0).unwrap().contains("Made Up Answer"), "{}", d.text(0).unwrap());
 }
+#[test]
+fn footer_ranges_follow_pages_when_a_cover_goes_on() {
+    let _g = lock();
+    let mut d = Pdf::new().unwrap();
+    for i in 0..6 { d.insert_blank(i, 612., 792.).unwrap(); }
+    for (slot, code, pages) in [("header", "A - <<1>>", "1-3"), ("header-2", "B - <<1>>", "4-6")] {
+        let mut o = tools::defaults(tools::find("header").unwrap());
+        o.insert("bc".into(), code.into());
+        o.insert("pages".into(), pages.into());
+        tools::set_layer(&mut d, slot, "packet", Some(&o)).unwrap();
+    }
+    let pages = |d: &Pdf| tools::layers(&d.save().unwrap(), "header").into_iter().map(|(_, o)| o["pages"].clone()).collect::<Vec<_>>();
+    // A cover from another file, put in front with Insert File.
+    let mut cover = Pdf::new().unwrap();
+    cover.insert_blank(0, 612., 792.).unwrap();
+    cover.add_text(0, crate::geom::pt(100., 100.), "Made-up cover", &Style::default()).unwrap();
+    let cover = again(&cover);
+    d.join(&cover, 0, None).unwrap();
+    assert_eq!(pages(&d), ["2-4", "5-7"]);
+    // A blank page inside exhibit A, B’s middle page deleted, and B’s last page moved to the front.
+    d.insert_blank(2, 612., 792.).unwrap();
+    assert_eq!(pages(&d), ["2, 4-5", "6-8"]);
+    d.delete_pages(&[6]).unwrap();
+    assert_eq!(pages(&d), ["2, 4-5", "6-7"]);
+    d.move_pages(&[6], 0).unwrap();
+    assert_eq!(pages(&d), ["3, 5-6", "1, 7"]);
+    // The stamps themselves stay on their pages, and none look foreign.
+    let d = again(&d);
+    assert!(d.text(0).unwrap().contains("B - 3") && d.text(1).unwrap().contains("Made-up cover"), "{:?} {:?}", d.text(0), d.text(1));
+    assert!(d.margins().unwrap().iter().all(|f| !f.code.contains(" - ")), "{:?}", d.margins().unwrap().iter().map(|f| &f.code).collect::<Vec<_>>());
+}

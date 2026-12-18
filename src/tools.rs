@@ -1103,6 +1103,46 @@ pub fn layer_pages(doc: &lopdf::Document) -> std::collections::HashMap<String, O
     };
     get().unwrap_or_default()
 }
+/// After pages were added, removed or moved (`now[i]` = where page i was, among `n`), make each
+/// header, footer or number layer's page range name the same pages as before.
+pub fn move_layer_pages(doc: &mut lopdf::Document, n: usize, now: &[Option<usize>]) -> Result<()> {
+    let Ok(id) = doc.catalog().and_then(|c| c.get(LAYERS.as_bytes())).and_then(|o| o.as_reference()) else {
+        // Kept directly in the catalog rather than as its own object.
+        let Ok(c) = doc.catalog_mut() else { return Ok(()) };
+        let Ok(p) = c.get_mut(LAYERS.as_bytes()).and_then(|o| o.as_dict_mut()) else { return Ok(()) };
+        return move_in(p, n, now);
+    };
+    let Ok(p) = doc.get_object_mut(id).and_then(|o| o.as_dict_mut()) else { return Ok(()) };
+    move_in(p, n, now)
+}
+fn move_in(p: &mut lopdf::Dictionary, n: usize, now: &[Option<usize>]) -> Result<()> {
+    let mut gone = vec![];
+    for (k, v) in p.iter_mut() {
+        let Ok(mut o) = serde_json::from_str::<BTreeMap<String, String>>(&crate::structure::untext(v)) else { continue };
+        let Some(r) = o.get("pages").cloned() else { continue };
+        let (range, sub) = split_subset(&r);
+        if range.is_empty() { continue; }
+        let Ok(was) = parse_ranges(range, n) else { continue };
+        let was: std::collections::HashSet<usize> = was.into_iter().flatten().collect();
+        let mut kept: Vec<usize> = now.iter().enumerate().filter_map(|(i, o)| o.filter(|o| was.contains(o)).map(|_| i)).collect();
+        kept.sort_unstable();
+        if kept.is_empty() { gone.push(k.clone()); continue; }
+        let mut parts: Vec<String> = vec![];
+        let mut i = 0;
+        while i < kept.len() {
+            let mut j = i;
+            while j + 1 < kept.len() && kept[j + 1] == kept[j] + 1 { j += 1; }
+            parts.push(if j > i { format!("{}-{}", kept[i] + 1, kept[j] + 1) } else { format!("{}", kept[i] + 1) });
+            i = j + 1;
+        }
+        let mut r = parts.join(", ");
+        if !sub.is_empty() { r = format!("{r} {sub}"); }
+        o.insert("pages".into(), r);
+        *v = crate::structure::text(&serde_json::to_string(&o)?);
+    }
+    for k in gone { p.remove(&k); }
+    Ok(())
+}
 /// Keep the settings in the PDF, so that Update can start from them.
 pub fn remember_layer(d: &mut Pdf, id: &str, o: Option<&BTreeMap<String, String>>) -> Result<()> {
     d.restructure(|doc| note_layer(doc, id, o))

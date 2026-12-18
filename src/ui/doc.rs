@@ -329,6 +329,10 @@ pub struct DocView {
     pub file_over: Option<Pos2>,
     /// The thumbnail area, and each visible thumbnail's box, from the last frame
     pub thumb_area: Option<(egui::Rect, bool)>,
+    /// A page the page pictures should bring into view, and how they were last scrolled (side, grid).
+    thumb_follow: Option<usize>,
+    thumb_seen: [(f32, f32); 2],
+    grid_cols: usize,
     thumb_boxes: Vec<(usize, egui::Rect)>,
     pub side: Side,
     pub outline: Vec<Outline>,
@@ -370,7 +374,7 @@ impl DocView {
             password: password.filter(|_| encrypted),
             offset: Vec2::ZERO, jump: None, page: 0, goto: None, tex: HashMap::new(), stale: BTreeSet::new(), zoomed_at: 0., thumbs: HashMap::new(), chars: HashMap::new(),
             items: HashMap::new(), annots: HashMap::new(), text_sel: None, sel: None, drag: None, typing: None, redactions: BTreeMap::new(), search: Search::default(),
-            paste_tag: String::new(), picked: BTreeSet::new(), page_drag: None, on_thumbs: false, hard: 0, push_down: true, poly: None, ask_date: false, thumb: 128., answers: Default::default(), press: None, said: vec![], top: (0, 0.), led: (0, 0.), pasteable: 0, guests: 0, ghost: None, pic: None, calc: None, file_over: None, thumb_area: None, thumb_boxes: vec![], side: Side::Pages, outline, grid: false, keys_on: true, form_page: None, two_up: false, paper: Paper::White, present: false, signed, measure: None, paras: HashMap::new(), comments: vec![], comments_at: 0,
+            paste_tag: String::new(), picked: BTreeSet::new(), page_drag: None, on_thumbs: false, hard: 0, push_down: true, poly: None, ask_date: false, thumb: 128., answers: Default::default(), press: None, said: vec![], top: (0, 0.), led: (0, 0.), pasteable: 0, guests: 0, ghost: None, pic: None, calc: None, file_over: None, thumb_area: None, thumb_follow: None, thumb_seen: [(0., 0.); 2], grid_cols: 1, thumb_boxes: vec![], side: Side::Pages, outline, grid: false, keys_on: true, form_page: None, two_up: false, paper: Paper::White, present: false, signed, measure: None, paras: HashMap::new(), comments: vec![], comments_at: 0,
         };
         d.measure();
         Ok(d)
@@ -620,6 +624,7 @@ impl DocView {
     }
     pub fn go(&mut self, p: usize) {
         self.goto = Some((p.min(self.sizes.len().saturating_sub(1)), 0.));
+        self.thumb_follow = self.goto.map(|g| g.0);
     }
     pub fn set_zoom(&mut self, z: f32, time: f64) {
         let z = z.clamp(0.1, 6.0);
@@ -1060,6 +1065,31 @@ impl DocView {
             }
         }
         self.keys(ui, out);
+    }
+    fn arrow(&mut self, ui: &Ui, k: Key) {
+        let fwd = matches!(k, Key::ArrowDown | Key::ArrowRight);
+        let thumbs = self.on_thumbs || self.grid;
+        if thumbs || matches!(k, Key::ArrowLeft | Key::ArrowRight) {
+            let at = if self.grid { self.picked.last().copied().unwrap_or(self.page) } else { self.page };
+            // In Organize, Up and Down go a whole row.
+            let step = if self.grid && matches!(k, Key::ArrowUp | Key::ArrowDown) { self.grid_cols } else if self.two_up && !thumbs { 2 } else { 1 };
+            if !fwd && at < step { return; }
+            let to = if fwd { at + step } else { at - step }.min(self.sizes.len().saturating_sub(1));
+            if self.grid { self.picked = [to].into(); }
+            self.go(to);
+            ui.ctx().request_repaint();
+        } else {
+            self.jump = Some(self.offset + vec2(0., if fwd { 60. } else { -60. }));
+        }
+    }
+    /// Arrow keys while organizing, where the page view isn't drawn.
+    pub fn grid_keys(&mut self, ui: &Ui) {
+        if !self.keys_on || self.typing.is_some() || ui.ctx().memory(|m| m.focused().is_some()) { return; }
+        let keys: Vec<Key> = ui.input(|i| i.events.iter().filter_map(|e| match e {
+            Event::Key { key: k @ (Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight), pressed: true, modifiers, .. } if !modifiers.any() => Some(*k),
+            _ => None,
+        }).collect());
+        for k in keys { self.arrow(ui, k); }
     }
     fn can_size(&self) -> bool {
         match &self.sel {
@@ -1728,6 +1758,11 @@ impl DocView {
                 }
                 Event::Key { key: Key::ArrowRight | Key::ArrowDown | Key::Space, pressed: true, .. } if self.present => self.go(self.page + 1),
                 Event::Key { key: Key::ArrowLeft | Key::ArrowUp, pressed: true, .. } if self.present => self.go(self.page.saturating_sub(1)),
+                // Left and Right turn the page. Up and Down scroll, or, after a click on the page
+                // pictures at the side or in Organize, move to the page above or below.
+                // Left and Right turn the page. Up and Down scroll, or, after a click on the page
+                // pictures at the side or in Organize, move to the page above or below.
+                Event::Key { key: k @ (Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight), pressed: true, modifiers, .. } if self.sel.is_none() && !modifiers.any() => self.arrow(ui, k),
                 Event::Key { key: Key::PageDown, pressed: true, .. } => self.go(self.page + if self.two_up { 2 } else { 1 }),
                 Event::Key { key: Key::PageUp, pressed: true, .. } => self.go(self.page.saturating_sub(if self.two_up { 2 } else { 1 })),
                 Event::Key { key: Key::Home, pressed: true, .. } => self.go(0),
@@ -1758,6 +1793,7 @@ impl DocView {
         let tw = self.thumb * if big { 1.33 } else { 1. };
         let cell = vec2(tw + 20., tw * 1.3 + 34.);
         let cols = if big { ((ui.available_width() - 10.) / cell.x).floor().max(1.) as usize } else { 1 };
+        if big { self.grid_cols = cols; }
         let n = self.sizes.len();
         let rows = n.div_ceil(cols);
         let area = ui.available_rect_before_wrap();
@@ -1767,7 +1803,17 @@ impl DocView {
         let mut budget = 2;
         let mut menu = None;
         let current = self.page;
-        egui::ScrollArea::vertical().id_salt((self.id, big)).auto_shrink(false).show_rows(ui, cell.y, rows, |ui, range| {
+        let mut sa = egui::ScrollArea::vertical().id_salt((self.id, big)).auto_shrink(false);
+        // Keep the page being gone to in view, without moving pictures that are already showing.
+        if let Some(p) = self.thumb_follow.take() {
+            let (seen, h) = self.thumb_seen[big as usize];
+            let row = cell.y + ui.spacing().item_spacing.y;
+            let top = (p / cols) as f32 * row;
+            if h > 0. && (top < seen || top + row > seen + h) {
+                sa = sa.vertical_scroll_offset((top - (h - row) / 2.).max(0.));
+            }
+        }
+        let shown = sa.show_rows(ui, cell.y, rows, |ui, range| {
             // Holding near an edge scrolls, to reach pages out of view.
             if let Some(p) = held {
                 let push = if p.y < area.min.y + 45. { 14. } else if p.y > area.max.y - 45. { -14. } else { 0. };
@@ -1872,6 +1918,7 @@ impl DocView {
                 });
             }
         });
+        self.thumb_seen[big as usize] = (shown.state.offset.y, shown.inner_rect.height());
         // Small pictures of pages far from view aren't worth their memory.
         if self.thumbs.len() > 120 {
             if let (Some(a), Some(b)) = (self.thumb_boxes.iter().map(|b| b.0).min(), self.thumb_boxes.iter().map(|b| b.0).max()) {

@@ -3236,7 +3236,7 @@ impl App {
                     });
                 }
                 egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::canvas(dark))).show(ctx, |ui| {
-                    if d.grid { d.thumbnails(ui, true, &mut acts); } else { d.canvas(ui, &mut self.mode, &mut self.pens, &mut acts); }
+                    if d.grid { d.thumbnails(ui, true, &mut acts); d.grid_keys(ui); } else { d.canvas(ui, &mut self.mode, &mut self.pens, &mut acts); }
                 });
             }
             if mark.is_some() { self.modal = mark; }
