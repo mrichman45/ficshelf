@@ -1194,6 +1194,12 @@ pub fn set_layer(d: &mut Pdf, id: &str, name: &str, o: Option<&BTreeMap<String, 
     };
     let Some(l) = new else {
         if !d.remove_layer(id)? {
+            // Its record can outlive it: the text was already taken off another way (as a
+            // header found on the pages, or in another program). Forget the record, or Remove
+            // stays offered and fails every time.
+            if layers(&d.save()?, kind(id)).iter().any(|x| x.0 == id) {
+                return remember_layer(d, id, None);
+            }
             bail!("There is nothing of that kind here that Pagewright added, so there is nothing to remove.");
         }
         return remember_layer(d, id, None);

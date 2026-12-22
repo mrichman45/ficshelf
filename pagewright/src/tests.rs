@@ -566,6 +566,22 @@ fn headers_update_and_come_off() {
     assert!(p.save().unwrap().len() < size + 3000, "{} {size}", p.save().unwrap().len());
 }
 #[test]
+fn header_whose_text_is_already_gone_can_be_removed() {
+    let _g = lock();
+    let mut p = basic();
+    let mut o = tools::defaults(tools::find("header").unwrap());
+    o.insert("tl".into(), "Gone {n}".into());
+    tools::set_layer(&mut p, "header", "x", Some(&o)).unwrap();
+    // Its text taken off the pages another way, leaving Pagewright's record behind.
+    assert!(p.remove_layer("header").unwrap());
+    assert!(!p.text(0).unwrap().contains("Gone"));
+    assert!(tools::recall_layer(&p.save().unwrap(), "header").is_some());
+    // Remove forgets the record instead of failing every time.
+    tools::set_layer(&mut p, "header", "x", None).unwrap();
+    assert!(tools::recall_layer(&p.save().unwrap(), "header").is_none());
+    assert!(tools::set_layer(&mut p, "header", "x", None).is_err());
+}
+#[test]
 fn radio_required_and_sums() {
     use crate::structure::*;
     let _g = lock();
