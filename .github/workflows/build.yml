@@ -127,8 +127,11 @@ jobs:
           version=$(node -p "require('./package.json').version")
           # On computers the program is Pagewright (the PDF editor and this
           # library in one); the name ends the way FicShelf's updater looks for.
+          # Tauri names the built program pagewright; inside the tarball it
+          # keeps FicShelf's old path, which earlier updaters make executable.
           tar czf "out/Pagewright_${version}_linux-arch-cachyos.tar.gz" \
-            install-local.sh src-tauri/icons-desktop src-tauri/target/release/ficshelf
+            --transform 's|^src-tauri/target/release/pagewright$|src-tauri/target/release/ficshelf|' \
+            install-local.sh src-tauri/icons-desktop src-tauri/target/release/pagewright
 
       - uses: actions/upload-artifact@v6
         with:

@@ -15,9 +15,10 @@ set -euo pipefail
 PREFIX=/usr/local
 APP_ID=org.ficshelf.app
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# Cargo names the program after the FicShelf package; on computers it is
-# Pagewright, the PDF editor and this library in one.
-BIN="$HERE/src-tauri/target/release/ficshelf"
+# Pagewright, the PDF editor and this library in one. A build here names it
+# pagewright; the release tarball keeps FicShelf's old path, ficshelf.
+BIN="$HERE/src-tauri/target/release/pagewright"
+[[ -x "$BIN" ]] || BIN="$HERE/src-tauri/target/release/ficshelf"
 ICONS="$HERE/src-tauri/icons-desktop"
 APPS="$PREFIX/share/applications"
 HICOLOR="$PREFIX/share/icons/hicolor"
