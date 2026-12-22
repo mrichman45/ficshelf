@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Pagewright Library
+Comment=Your books: EPUB, PDF and CBZ
+Exec=pagewright --library %F
+Icon=pagewright
+Terminal=false
+NoDisplay=true
+StartupWMClass=org.ficshelf.app

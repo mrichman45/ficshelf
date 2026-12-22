@@ -125,8 +125,10 @@ jobs:
           cp src-tauri/target/release/bundle/deb/*.deb out/
           # The plain program, laid out the way install-local.sh expects.
           version=$(node -p "require('./package.json').version")
-          tar czf "out/FicShelf_${version}_linux-arch-cachyos.tar.gz" \
-            install-local.sh src-tauri/icons src-tauri/target/release/ficshelf
+          # On computers the program is Pagewright (the PDF editor and this
+          # library in one); the name ends the way FicShelf's updater looks for.
+          tar czf "out/Pagewright_${version}_linux-arch-cachyos.tar.gz" \
+            install-local.sh src-tauri/icons-desktop src-tauri/target/release/ficshelf
 
       - uses: actions/upload-artifact@v6
         with:

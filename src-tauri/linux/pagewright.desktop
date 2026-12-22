@@ -1,0 +1,25 @@
+[Desktop Entry]
+Type=Application
+Name=Pagewright
+GenericName=PDF Editor and Reading Library
+Comment=Edit PDFs, and read and organise EPUB, PDF and CBZ files
+Exec={{exec}} %F
+Icon={{icon}}
+Terminal=false
+Categories=Office;Viewer;
+Keywords=pdf;editor;ebook;epub;comic;cbz;fanfiction;ao3;library;
+StartupWMClass=pagewright
+{{#if mime_type}}
+MimeType={{mime_type}}
+{{/if}}
+Actions=library;update;
+
+[Desktop Action library]
+Name=Library
+Icon=pagewright
+Exec={{exec}} --library
+
+[Desktop Action update]
+Name=Check for updates now
+Icon=system-software-update
+Exec={{exec}} --update

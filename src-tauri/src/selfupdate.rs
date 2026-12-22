@@ -16,8 +16,8 @@
 use anyhow::{anyhow, Context, Result};
 use std::path::{Path, PathBuf};
 
-pub const PREVIOUS_LINUX: &str = "/usr/local/bin/ficshelf-previous";
-const LOCAL_LINUX: &str = "/usr/local/bin/ficshelf";
+pub const PREVIOUS_LINUX: &str = "/usr/local/bin/pagewright-previous";
+const LOCAL_LINUX: &str = "/usr/local/bin/pagewright";
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Kind {
@@ -81,7 +81,7 @@ pub fn asset_suffix(k: &Kind) -> Option<&'static str> {
 
 /// Where the version before is kept on Windows.
 pub fn previous_windows(local_data: &Path) -> PathBuf {
-    local_data.join("previous").join("FicShelf.exe")
+    local_data.join("previous").join("Pagewright.exe")
 }
 
 /// The previous version's program, if one was kept.
