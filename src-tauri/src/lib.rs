@@ -141,6 +141,65 @@ fn find_book(state: &AppState, conn: &rusqlite::Connection, id: i64) -> Result<d
         .ok_or_else(|| "that book is not in the library".to_string())
 }
 
+/// Pagewright, the PDF editor, when it is installed: the path the combined
+/// AppImage gives in PAGEWRIGHT, beside FicShelf itself (the combined Windows
+/// install), then wherever Pagewright's own installers put it. Never on a
+/// phone.
+fn pagewright_exe() -> Option<PathBuf> {
+    if cfg!(any(target_os = "android", target_os = "ios")) {
+        return None;
+    }
+    if let Some(p) = std::env::var_os("PAGEWRIGHT").map(PathBuf::from).filter(|p| p.is_file()) {
+        return Some(p);
+    }
+    let name = if cfg!(windows) { "pagewright.exe" } else { "pagewright" };
+    let mut places: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
+        places.push(dir.join(name));
+    }
+    if cfg!(windows) {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            places.push(PathBuf::from(local).join("Programs").join("Pagewright").join(name));
+        }
+    } else {
+        if let Some(path) = std::env::var_os("PATH") {
+            places.extend(std::env::split_paths(&path).map(|d| d.join(name)));
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            places.push(PathBuf::from(home).join(".local/lib/pagewright").join(name));
+        }
+        places.push(PathBuf::from("/usr/lib/pagewright/pagewright"));
+    }
+    places.into_iter().find(|p| p.is_file())
+}
+
+/// Whether "Edit in Pagewright" can be offered.
+#[tauri::command]
+fn pagewright_available() -> bool {
+    pagewright_exe().is_some()
+}
+
+/// Open a PDF in Pagewright. FicShelf keeps running; the reader shows the
+/// file as it was until the book is opened again.
+#[tauri::command]
+fn edit_in_pagewright(state: State<'_, AppState>, id: i64) -> Result<(), String> {
+    let exe = pagewright_exe().ok_or("Pagewright is not installed.")?;
+    let path = {
+        let conn = state.conn.lock().map_err(err)?;
+        find_book(&state, &conn, id)?.path
+    };
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.arg(&path);
+    // Started from inside an AppImage, FicShelf's bundled-library settings
+    // would be inherited and could break Pagewright's own.
+    if std::env::var_os("APPIMAGE").is_some() {
+        for v in ["LD_LIBRARY_PATH", "GTK_PATH", "GIO_MODULE_DIR", "GDK_PIXBUF_MODULE_FILE", "GSETTINGS_SCHEMA_DIR", "GST_PLUGIN_SYSTEM_PATH", "GST_PLUGIN_SYSTEM_PATH_1_0", "XDG_DATA_DIRS"] {
+            cmd.env_remove(v);
+        }
+    }
+    cmd.spawn().map(|_| ()).map_err(|e| format!("Could not start Pagewright: {e}"))
+}
+
 /// Collect the files FicShelf was asked to open since the last call.
 #[tauri::command]
 fn take_open_requests() -> Vec<String> {
@@ -3660,6 +3719,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             take_open_requests,
+            pagewright_available,
+            edit_in_pagewright,
             open_file,
             add_opened_file,
             list_books,

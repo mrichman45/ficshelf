@@ -5907,6 +5907,22 @@ function pdfParagraphs(items) {
   return out;
 }
 
+/// Pagewright, the PDF editor that ships alongside FicShelf on computers.
+let pagewright = false;
+invoke("pagewright_available").then((on) => (pagewright = on)).catch(() => {});
+
+$("#reader-pagewright").addEventListener("click", async () => {
+  $("#more-sheet").close();
+  const book = notes.book;
+  if (!book) return;
+  try {
+    await call("edit_in_pagewright", { id: book.id });
+    toast(`Opened “${book.title}” in Pagewright. Open it here again after saving to see your changes.`);
+  } catch {
+    /* call() showed why */
+  }
+});
+
 $("#reader-reflow").addEventListener("click", () => {
   $("#more-sheet").close();
   setPref("pdfReflow", pref("pdfReflow", "") === "1" ? "" : "1");
@@ -5915,6 +5931,7 @@ $("#reader-reflow").addEventListener("click", () => {
 $("#reader-more").addEventListener("click", () => {
   const pdf = state.reader?.kind === "pdf";
   $("#reader-reflow").hidden = !pdf;
+  $("#reader-pagewright").hidden = !(pdf && pagewright);
   $("#reader-reflow").textContent =
     pref("pdfReflow", "") === "1" ? "📄  Page view: the PDF as printed" : "📄  Text view: words wrap to fit the screen";
   $("#reader-side").textContent = side.book ? "📖  Close the second book" : "📖  A second book beside this one";
