@@ -5907,6 +5907,22 @@ function pdfParagraphs(items) {
   return out;
 }
 
+/// Pagewright, the PDF editor that ships alongside FicShelf on computers.
+let pagewright = false;
+invoke("pagewright_available").then((on) => (pagewright = on)).catch(() => {});
+
+$("#reader-pagewright").addEventListener("click", async () => {
+  $("#more-sheet").close();
+  const book = notes.book;
+  if (!book) return;
+  try {
+    await call("edit_in_pagewright", { id: book.id });
+    toast(`Opened “${book.title}” in Pagewright. Open it here again after saving to see your changes.`);
+  } catch {
+    /* call() showed why */
+  }
+});
+
 $("#reader-reflow").addEventListener("click", () => {
   $("#more-sheet").close();
   setPref("pdfReflow", pref("pdfReflow", "") === "1" ? "" : "1");
@@ -5915,6 +5931,7 @@ $("#reader-reflow").addEventListener("click", () => {
 $("#reader-more").addEventListener("click", () => {
   const pdf = state.reader?.kind === "pdf";
   $("#reader-reflow").hidden = !pdf;
+  $("#reader-pagewright").hidden = !(pdf && pagewright);
   $("#reader-reflow").textContent =
     pref("pdfReflow", "") === "1" ? "📄  Page view: the PDF as printed" : "📄  Text view: words wrap to fit the screen";
   $("#reader-side").textContent = side.book ? "📖  Close the second book" : "📖  A second book beside this one";
@@ -7620,7 +7637,7 @@ async function checkForNewVersion({ quiet }) {
   if (!quiet) $("#about-status").textContent = `FicShelf ${u.latest} is available.`;
   // "Later" on this version keeps it quiet until the next one.
   if (quiet && pref("updateDismissed", "") === u.latest) return;
-  $("#app-update-text").textContent = `FicShelf ${u.latest} is available (you have ${u.current}).`;
+  $("#app-update-text").textContent = `${u.product || "FicShelf"} ${u.latest} is available (you have ${u.current}).`;
   $("#app-update").dataset.version = u.latest;
   $("#app-update").dataset.download = u.download || u.page;
   $("#app-update").dataset.page = u.page;
@@ -7679,7 +7696,7 @@ async function openUpdateDialog() {
     return;
   }
   if (selfUpdate.kind === "manual" || IS_ANDROID) {
-    $("#update-status").textContent = `FicShelf ${u.latest} is available (you have ${u.current}). Download it from the release page.`;
+    $("#update-status").textContent = `${u.product || "FicShelf"} ${u.latest} is available (you have ${u.current}). Download it from the release page.`;
     return;
   }
   const how = {

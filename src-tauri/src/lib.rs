@@ -141,6 +141,68 @@ fn find_book(state: &AppState, conn: &rusqlite::Connection, id: i64) -> Result<d
         .ok_or_else(|| "that book is not in the library".to_string())
 }
 
+/// Pagewright, the PDF editor, when it is installed: the path the combined
+/// AppImage gives in PAGEWRIGHT, beside FicShelf itself (the combined Windows
+/// install), then wherever Pagewright's own installers put it. Never on a
+/// phone.
+fn pagewright_exe() -> Option<PathBuf> {
+    if cfg!(any(target_os = "android", target_os = "ios")) {
+        return None;
+    }
+    if let Some(p) = std::env::var_os("PAGEWRIGHT").map(PathBuf::from).filter(|p| p.is_file()) {
+        return Some(p);
+    }
+    let name = if cfg!(windows) { "pagewright.exe" } else { "pagewright" };
+    let mut places: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
+        places.push(dir.join(name));
+    }
+    if cfg!(windows) {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            places.push(PathBuf::from(local).join("Programs").join("Pagewright").join(name));
+        }
+    } else {
+        if let Some(path) = std::env::var_os("PATH") {
+            places.extend(std::env::split_paths(&path).map(|d| d.join(name)));
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            places.push(PathBuf::from(home).join(".local/lib/pagewright").join(name));
+        }
+        places.push(PathBuf::from("/usr/lib/pagewright/pagewright"));
+    }
+    places.into_iter().find(|p| p.is_file())
+}
+
+/// Whether "Edit in Pagewright" can be offered.
+#[tauri::command]
+fn pagewright_available() -> bool {
+    pagewright_exe().is_some()
+}
+
+/// Open a PDF in Pagewright. FicShelf keeps running; the reader shows the
+/// file as it was until the book is opened again.
+#[tauri::command]
+fn edit_in_pagewright(state: State<'_, AppState>, id: i64) -> Result<(), String> {
+    let exe = pagewright_exe().ok_or("Pagewright is not installed.")?;
+    let path = {
+        let conn = state.conn.lock().map_err(err)?;
+        find_book(&state, &conn, id)?.path
+    };
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.arg(&path);
+    // Started from inside an AppImage, FicShelf's bundled-library settings
+    // would be inherited and could break Pagewright's own.
+    if std::env::var_os("APPIMAGE").is_some() {
+        for v in ["LD_LIBRARY_PATH", "GTK_PATH", "GIO_MODULE_DIR", "GDK_PIXBUF_MODULE_FILE", "GSETTINGS_SCHEMA_DIR", "GST_PLUGIN_SYSTEM_PATH", "GST_PLUGIN_SYSTEM_PATH_1_0", "XDG_DATA_DIRS"] {
+            cmd.env_remove(v);
+        }
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("Could not start Pagewright: {e}"))?;
+    // Collected when it exits, so it doesn't linger as a defunct process.
+    std::thread::spawn(move || child.wait().ok());
+    Ok(())
+}
+
 /// Collect the files FicShelf was asked to open since the last call.
 #[tauri::command]
 fn take_open_requests() -> Vec<String> {
@@ -3264,6 +3326,9 @@ fn ao3_cooldown(state: State<'_, AppState>) -> Option<Ao3Cooldown> {
 
 const RELEASES_API: &str = "https://api.github.com/repos/mrichman45/ficshelf/releases/latest";
 const RELEASES_PAGE: &str = "https://github.com/mrichman45/ficshelf/releases";
+/// FicShelf and Pagewright together; see selfupdate::readwright_version.
+const READWRIGHT_API: &str = "https://api.github.com/repos/mrichman45/readwright/releases/latest";
+const READWRIGHT_PAGE: &str = "https://github.com/mrichman45/readwright/releases";
 
 #[derive(Serialize)]
 struct AppUpdate {
@@ -3275,14 +3340,24 @@ struct AppUpdate {
     /// The file for this kind of device, when there is one to fetch
     /// directly (the APK on a phone, the installer on Windows).
     download: Option<String>,
+    /// What is being updated: "FicShelf", or "Readwright" when FicShelf
+    /// came in that package.
+    product: &'static str,
 }
 
 /// Ask GitHub (never AO3) for FicShelf's latest release. One small request,
 /// made at most once a day by the front end, or when asked.
 #[tauri::command]
 async fn check_app_update(app: tauri::AppHandle) -> Result<AppUpdate, String> {
+    if let Some(current) = selfupdate::readwright_version() {
+        let v = latest_release(READWRIGHT_API).await?;
+        let latest = v["tag_name"].as_str().unwrap_or("").trim_start_matches('v').to_string();
+        let page = v["html_url"].as_str().unwrap_or(READWRIGHT_PAGE).to_string();
+        let download = if cfg!(target_os = "windows") { release_asset(&v, "-Setup.exe") } else { None };
+        return Ok(AppUpdate { newer: util::version_newer(&latest, &current), current, latest, page, download, product: "Readwright" });
+    }
     let current = app.package_info().version.to_string();
-    let v = latest_release().await?;
+    let v = latest_release(RELEASES_API).await?;
     let latest = v["tag_name"].as_str().unwrap_or("").trim_start_matches('v').to_string();
     let page = v["html_url"].as_str().unwrap_or(RELEASES_PAGE).to_string();
     let wanted = if cfg!(target_os = "android") {
@@ -3293,7 +3368,7 @@ async fn check_app_update(app: tauri::AppHandle) -> Result<AppUpdate, String> {
         None // Linux: the release page, for the right package
     };
     let download = wanted.and_then(|suffix| release_asset(&v, suffix));
-    Ok(AppUpdate { newer: util::version_newer(&latest, &current), current, latest, page, download })
+    Ok(AppUpdate { newer: util::version_newer(&latest, &current), current, latest, page, download, product: "FicShelf" })
 }
 
 fn release_asset(v: &serde_json::Value, suffix: &str) -> Option<String> {
@@ -3303,15 +3378,15 @@ fn release_asset(v: &serde_json::Value, suffix: &str) -> Option<String> {
     })
 }
 
-/// The newest FicShelf release, from GitHub.
-async fn latest_release() -> Result<serde_json::Value, String> {
+/// The newest release at a GitHub releases API address.
+async fn latest_release(api: &str) -> Result<serde_json::Value, String> {
     let client = reqwest::Client::builder()
         .user_agent(concat!("FicShelf/", env!("CARGO_PKG_VERSION"), " (update check)"))
         .timeout(std::time::Duration::from_secs(20))
         .build()
         .map_err(err)?;
     let resp = client
-        .get(RELEASES_API)
+        .get(api)
         .header(reqwest::header::ACCEPT, "application/vnd.github+json")
         .send()
         .await
@@ -3350,7 +3425,7 @@ async fn install_update(app: tauri::AppHandle) -> Result<(), String> {
     use tauri::Emitter;
     let k = selfupdate::kind();
     let suffix = selfupdate::asset_suffix(&k).ok_or("this copy of FicShelf can't update itself; use the release page")?;
-    let v = latest_release().await?;
+    let v = latest_release(RELEASES_API).await?;
     let latest = v["tag_name"].as_str().unwrap_or("").trim_start_matches('v').to_string();
     let url = release_asset(&v, suffix).ok_or("the newest release has no file for this computer yet")?;
     let name = url.rsplit('/').next().unwrap_or("update").to_string();
@@ -3660,6 +3735,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             take_open_requests,
+            pagewright_available,
+            edit_in_pagewright,
             open_file,
             add_opened_file,
             list_books,
