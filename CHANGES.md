@@ -2,6 +2,19 @@
 
 Each release's section here is shown at the top of its page on GitHub.
 
+## 3.0.0
+
+**On computers, FicShelf is now Pagewright**: the Pagewright PDF editor and your FicShelf library in one program. The Android app is still FicShelf.
+
+- **Opening Pagewright** shows the PDF editor's home. The new **Library** button opens your books; so does right-click → **Library** on Pagewright's menu entry or taskbar icon. Typing `ficshelf` in a terminal still opens the library.
+- **Double-click a PDF** to edit it in Pagewright. **Double-click an EPUB** (or a comic or Kindle book) to read it in the library. If it isn't in your library yet, the reader shows **Add to library**, and nothing about the book is kept until you press it. If the library is already open, the book opens there.
+- **Edit this PDF**: in the library's PDF reader, **⋮ → Edit this PDF** opens the file in the editor. In the editor, **View → Open In Library** goes back.
+- **Your library stays where it is**, with every book, position and setting. Pagewright's editor settings carry over too.
+- **Page numbers are much faster** for books split into many files: a Bible-sized book with a file per chapter numbers its pages in about 30 seconds instead of over two minutes.
+- Fixed: memory crept up with every book opened, until the app was restarted.
+
+**Installing on CachyOS:** unpack the `linux-arch-cachyos` file and run `sudo ./install-local.sh`; it replaces FicShelf. If you also had Pagewright installed separately, remove it: `sudo pacman -R pagewright`, and any copy in `~/.local` from Pagewright's own installer. **On Windows**, the installer removes earlier FicShelf and Pagewright installs first.
+
 ## 2.4.0
 
 FanFiction.net and Wattpad, the honest way: FicShelf doesn't download from either (FanFiction.net sits behind a bot check, and Wattpad only allows reading in a browser or its app), but it keeps track of them.
