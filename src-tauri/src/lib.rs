@@ -197,7 +197,10 @@ fn edit_in_pagewright(state: State<'_, AppState>, id: i64) -> Result<(), String>
             cmd.env_remove(v);
         }
     }
-    cmd.spawn().map(|_| ()).map_err(|e| format!("Could not start Pagewright: {e}"))
+    let mut child = cmd.spawn().map_err(|e| format!("Could not start Pagewright: {e}"))?;
+    // Collected when it exits, so it doesn't linger as a defunct process.
+    std::thread::spawn(move || child.wait().ok());
+    Ok(())
 }
 
 /// Collect the files FicShelf was asked to open since the last call.
