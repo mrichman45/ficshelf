@@ -53,11 +53,10 @@ base64 = "0.22"
 # silently falls back to an in-memory mock and the password is lost on exit.
 # crypto-rust encrypts the password on its way over D-Bus to the Secret Service.
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
-# Pagewright, the PDF editor: on computers this program is Pagewright, with
-# the library below and the editor in one executable (see main.rs). The
-# Android app is FicShelf alone. Pinned to a commit; move REV in both places
-# (here and [patch.crates-io]) together.
-pagewright = { git = "https://github.com/mrichman45/pagewright", rev = "c5dfbe8b298f91798b9d293602ba3911912d2569", features = ["embedded"] }
+# Pagewright, the PDF editor (../pagewright): on computers this program is
+# Pagewright, with the library below and the editor in one executable (see
+# main.rs). The Android app is FicShelf alone.
+pagewright = { path = "../pagewright", features = ["embedded"] }
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 # One FicShelf at a time: "Check for updates now" from the icon's menu
 # reaches the copy already open.
@@ -86,6 +85,13 @@ codegen-units = 1
 # Pagewright turns a panic while converting an Office file into an error
 # message (catch_unwind); "abort" would close the whole editor instead.
 panic = "unwind"
+
+# Pagewright's image decoding is much slower at opt-level "s".
+[profile.release.package.image]
+opt-level = 3
+
+[profile.release.package.zune-heic]
+opt-level = 3
 strip = true
 
 [lints.rust]
@@ -93,10 +99,10 @@ strip = true
 # own, outside the app.
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(nodeps)'] }
 
-# Pagewright's own fixes to these crates (its vendor/ folder). Patches only
-# apply from the top-level project, so they are repeated here.
+# Pagewright's own fixes to these crates (pagewright/vendor). Patches only
+# apply from the top-level project, so they live here.
 [patch.crates-io]
-lopdf = { git = "https://github.com/mrichman45/pagewright", rev = "c5dfbe8b298f91798b9d293602ba3911912d2569" }
-office2pdf = { git = "https://github.com/mrichman45/pagewright", rev = "c5dfbe8b298f91798b9d293602ba3911912d2569" }
-docxide-pdf = { git = "https://github.com/mrichman45/pagewright", rev = "c5dfbe8b298f91798b9d293602ba3911912d2569" }
-smithay-clipboard = { git = "https://github.com/mrichman45/pagewright", rev = "c5dfbe8b298f91798b9d293602ba3911912d2569" }
+lopdf = { path = "../pagewright/vendor/lopdf" }
+office2pdf = { path = "../pagewright/vendor/office2pdf" }
+docxide-pdf = { path = "../pagewright/vendor/docxide-pdf" }
+smithay-clipboard = { path = "../pagewright/vendor/smithay-clipboard" }

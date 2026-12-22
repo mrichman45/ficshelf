@@ -10,11 +10,9 @@ Offline PDF editor and toolbox for Linux and Windows, written in Rust.
 - **64 tools** for merging, splitting, compressing, OCR (with a check of doubtful words), converting, cleaning, signing and protecting in bulk, plus batch actions, folder search, comparison and print-shop checks. Turns Office files, photos (HEIC and PSD too), Markdown, email, e-books, comics and ZIPs into PDFs. Find any of them with Ctrl+K.
 
 ## Install
-CachyOS and Arch: `sudo pacman -U pagewright-linux-x64.pkg.tar.zst` (remove with `sudo pacman -R pagewright`).
-Other Linux: run `Pagewright-x86_64.AppImage`, or unpack `pagewright-linux-x64.tar.gz` and run `./install.sh` (`--uninstall` removes it).
-Windows: run `Pagewright-Setup.exe` (Start menu entry, listed in Settings > Apps), or just `Pagewright.exe` (one file, nothing to install). They are not code-signed, so SmartScreen may ask you to confirm.
+Pagewright is built and released from this repository, together with the reading library: on Linux and Windows the program called Pagewright is this editor and FicShelf's library in one (see the [main README](../README.md)). Install it from the [releases](https://github.com/mrichman45/ficshelf/releases); on CachyOS, unpack the `linux-arch-cachyos` file and run `sudo ./install-local.sh`. Updates come through **Check for updates** (the editor hands over to the library's updater).
 
-Check for Updates (in About) updates whichever of these you use.
+This folder is the editor itself, a Rust library (`src/lib.rs`) the program in `src-tauri` carries inside it; its build settings and crate patches are in `src-tauri/Cargo.toml`. Its history from when it had its own repository is kept: `git log` the second parent of the commit that brought it in ("Bring in Pagewright, with its history").
 
 Virtual machines without a graphics driver (WinBoat, for example) are fine: the window is then drawn on the CPU. `--software` forces that.
 

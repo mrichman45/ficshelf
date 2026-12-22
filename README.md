@@ -9,8 +9,8 @@ uploaded, nothing is served to anyone else, and the app works with no internet
 at all apart from the AO3 features.
 
 **On computers this is Pagewright.** On Linux and Windows the program is
-called Pagewright: the [Pagewright](https://github.com/mrichman45/pagewright)
-PDF editor and this library in one executable, each in its own window.
+called Pagewright: the Pagewright PDF editor ([`pagewright/`](pagewright/))
+and this library in one executable, each in its own window.
 Starting it shows the editor's home, whose **Library** button (or
 right-click → **Library** on the menu entry) opens your books. PDFs opened
 from the file manager go to the editor, EPUBs, comics and Kindle books to the
@@ -110,10 +110,10 @@ For a plain binary, `src-tauri/target/release/pagewright` (installed by
 `sudo ./install-local.sh`, which replaces an earlier FicShelf
 install; `ficshelf` stays as a command that opens the library).
 
-The PDF editor comes from the pagewright repository at the commit named in
-`src-tauri/Cargo.toml` (twice: the dependency and `[patch.crates-io]`); move
-both together to take a newer Pagewright. A separately installed Pagewright
-package is no longer needed (`sudo pacman -R pagewright`).
+The PDF editor's code is in [`pagewright/`](pagewright/), built into the
+program on Linux and Windows (not on Android). A separately installed
+Pagewright is no longer needed: `sudo pacman -R pagewright`, and remove any
+copy in `~/.local` from its old installer.
 
 To run it while working on it: `npm run tauri dev`.
 
