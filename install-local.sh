@@ -71,7 +71,8 @@ GenericName=Reading Library
 Comment=Read and organise EPUB, PDF and CBZ files
 Exec=$PREFIX/bin/ficshelf %F
 Icon=ficshelf
-MimeType=application/epub+zip;application/pdf;
+# PDFs are Pagewright's; FicShelf still opens one it is handed directly.
+MimeType=application/epub+zip;
 Terminal=false
 Categories=Office;Viewer;
 Keywords=ebook;epub;pdf;comic;cbz;fanfiction;ao3;
