@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# Install (or remove) a locally built FicShelf under /usr/local on Linux.
+# Install (or remove) a locally built Pagewright (the PDF editor and the
+# FicShelf library in one) under /usr/local on Linux. Replaces a FicShelf
+# installed by an earlier copy of this script.
 #
 #   sudo ./install-local.sh              install the release build
 #   sudo ./install-local.sh --uninstall  remove it again
 #
-# Only the program, its icons and its menu entry are touched. The library
+# Only the program, its icons and its menu entries are touched. The library
 # (database, covers, downloaded works) lives in ~/.local/share/org.ficshelf.app
 # and is never removed by this script.
 
@@ -13,8 +15,12 @@ set -euo pipefail
 PREFIX=/usr/local
 APP_ID=org.ficshelf.app
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Cargo names the program after the FicShelf package; on computers it is
+# Pagewright, the PDF editor and this library in one.
 BIN="$HERE/src-tauri/target/release/ficshelf"
-ICONS="$HERE/src-tauri/icons"
+ICONS="$HERE/src-tauri/icons-desktop"
+APPS="$PREFIX/share/applications"
+HICOLOR="$PREFIX/share/icons/hicolor"
 
 if [[ $EUID -ne 0 ]]; then
   echo "Run this with sudo." >&2
@@ -22,21 +28,27 @@ if [[ $EUID -ne 0 ]]; then
 fi
 
 refresh() {
-  update-desktop-database -q "$PREFIX/share/applications" 2>/dev/null || true
-  gtk-update-icon-cache -q -t "$PREFIX/share/icons/hicolor" 2>/dev/null || true
+  update-desktop-database -q "$APPS" 2>/dev/null || true
+  gtk-update-icon-cache -q -t "$HICOLOR" 2>/dev/null || true
+}
+
+# FicShelf as it was before it became part of Pagewright.
+remove_old_ficshelf() {
+  rm -f "$PREFIX/bin/ficshelf" "$PREFIX/bin/ficshelf-previous" "$APPS/ficshelf.desktop"
+  for size in 32x32 128x128 256x256 512x512; do
+    rm -f "$HICOLOR/$size/apps/ficshelf.png" "$HICOLOR/$size/apps/$APP_ID.png"
+  done
 }
 
 uninstall() {
-  # Both names, so an install from an older copy of this script goes too.
-  rm -f "$PREFIX/bin/ficshelf" "$PREFIX/bin/ficshelf-previous" \
-        "$PREFIX/share/applications/$APP_ID.desktop" \
-        "$PREFIX/share/applications/ficshelf.desktop"
-  for size in 32x32 128x128 256x256 512x512; do
-    rm -f "$PREFIX/share/icons/hicolor/$size/apps/ficshelf.png" \
-          "$PREFIX/share/icons/hicolor/$size/apps/$APP_ID.png"
+  remove_old_ficshelf
+  rm -f "$PREFIX/bin/pagewright" "$PREFIX/bin/pagewright-previous" \
+        "$APPS/pagewright.desktop" "$APPS/$APP_ID.desktop"
+  for size in 32x32 128x128 256x256; do
+    rm -f "$HICOLOR/$size/apps/pagewright.png"
   done
   refresh
-  echo "FicShelf removed. Your library in ~/.local/share/$APP_ID was left alone."
+  echo "Pagewright removed. Your library in ~/.local/share/$APP_ID was left alone."
 }
 
 if [[ "${1:-}" == "--uninstall" ]]; then
@@ -52,45 +64,73 @@ fi
 
 # Keep the version being replaced, for "Open previous version" (only when
 # it really is a different program).
-if [[ -x "$PREFIX/bin/ficshelf" ]] && ! cmp -s "$PREFIX/bin/ficshelf" "$BIN"; then
-  install -Dm755 "$PREFIX/bin/ficshelf" "$PREFIX/bin/ficshelf-previous"
+if [[ -x "$PREFIX/bin/pagewright" ]] && ! cmp -s "$PREFIX/bin/pagewright" "$BIN"; then
+  install -Dm755 "$PREFIX/bin/pagewright" "$PREFIX/bin/pagewright-previous"
 fi
-install -Dm755 "$BIN" "$PREFIX/bin/ficshelf"
-install -Dm644 "$ICONS/32x32.png"       "$PREFIX/share/icons/hicolor/32x32/apps/ficshelf.png"
-install -Dm644 "$ICONS/128x128.png"     "$PREFIX/share/icons/hicolor/128x128/apps/ficshelf.png"
-install -Dm644 "$ICONS/128x128@2x.png"  "$PREFIX/share/icons/hicolor/256x256/apps/ficshelf.png"
-install -Dm644 "$ICONS/icon.png"        "$PREFIX/share/icons/hicolor/512x512/apps/ficshelf.png"
+install -Dm755 "$BIN" "$PREFIX/bin/pagewright"
+remove_old_ficshelf
+# "ficshelf" still opens the library: from a terminal, and when a FicShelf
+# from before Pagewright updates itself to this and starts itself again.
+install -Dm755 /dev/stdin "$PREFIX/bin/ficshelf" <<'WRAPPER'
+#!/bin/sh
+exec /usr/local/bin/pagewright --library "$@"
+WRAPPER
+install -Dm644 "$ICONS/32x32.png"      "$HICOLOR/32x32/apps/pagewright.png"
+install -Dm644 "$ICONS/128x128.png"    "$HICOLOR/128x128/apps/pagewright.png"
+install -Dm644 "$ICONS/128x128@2x.png" "$HICOLOR/256x256/apps/pagewright.png"
 
-# Named after the app id, which is what Wayland compositors (Plasma included)
-# use to match the running window to its menu entry and taskbar icon.
-install -Dm644 /dev/stdin "$PREFIX/share/applications/$APP_ID.desktop" <<EOF
+PREVIOUS=""
+[[ -x "$PREFIX/bin/pagewright-previous" ]] && PREVIOUS="previous;"
+
+# The menu entry. PDFs open in the editor, EPUBs in the library.
+install -Dm644 /dev/stdin "$APPS/pagewright.desktop" <<DESKTOP
 [Desktop Entry]
 Type=Application
-Name=FicShelf
-GenericName=Reading Library
-Comment=Read and organise EPUB, PDF and CBZ files
-Exec=$PREFIX/bin/ficshelf %F
-Icon=ficshelf
-# PDFs are Pagewright's; FicShelf still opens one it is handed directly.
-MimeType=application/epub+zip;
+Name=Pagewright
+GenericName=PDF Editor and Reading Library
+Comment=Edit PDFs, and read and organise EPUB, PDF and CBZ files
+Exec=$PREFIX/bin/pagewright %F
+Icon=pagewright
 Terminal=false
 Categories=Office;Viewer;
-Keywords=ebook;epub;pdf;comic;cbz;fanfiction;ao3;
-StartupWMClass=ficshelf
-Actions=update;$( [[ -x "$PREFIX/bin/ficshelf-previous" ]] && echo "previous;" )
+Keywords=pdf;editor;ebook;epub;comic;cbz;fanfiction;ao3;library;
+StartupWMClass=pagewright
+MimeType=application/epub+zip;application/pdf;
+Actions=library;update;$PREVIOUS
 
-# The right-click menu on FicShelf's menu entry and taskbar icon.
+# The right-click menu on Pagewright's menu entry and taskbar icon.
+[Desktop Action library]
+Name=Library
+Icon=pagewright
+Exec=$PREFIX/bin/pagewright --library
+
 [Desktop Action update]
 Name=Check for updates now
 Icon=system-software-update
-Exec=$PREFIX/bin/ficshelf --update
-$( [[ -x "$PREFIX/bin/ficshelf-previous" ]] && printf '%s\n' \
-  "" "[Desktop Action previous]" "Name=Open previous version" "Icon=document-open-recent" "Exec=$PREFIX/bin/ficshelf-previous" )
-EOF
+Exec=$PREFIX/bin/pagewright --update
+DESKTOP
+if [[ -n "$PREVIOUS" ]]; then
+  cat >> "$APPS/pagewright.desktop" <<DESKTOP
 
-# An older copy of this script used a different file name; drop it so the
-# menu does not show FicShelf twice.
-rm -f "$PREFIX/share/applications/ficshelf.desktop"
+[Desktop Action previous]
+Name=Open previous version
+Icon=document-open-recent
+Exec=$PREFIX/bin/pagewright-previous
+DESKTOP
+fi
+
+# Hidden; named after the library window's app id, which Wayland compositors
+# (Plasma included) use to give that window Pagewright's name and icon.
+install -Dm644 /dev/stdin "$APPS/$APP_ID.desktop" <<DESKTOP
+[Desktop Entry]
+Type=Application
+Name=Pagewright Library
+Exec=$PREFIX/bin/pagewright --library %F
+Icon=pagewright
+Terminal=false
+NoDisplay=true
+StartupWMClass=$APP_ID
+DESKTOP
 
 refresh
-echo "Installed. FicShelf is in your application menu; or run: ficshelf"
+echo "Installed. Pagewright is in your application menu; or run: pagewright"

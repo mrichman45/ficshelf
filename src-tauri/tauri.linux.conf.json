@@ -1,5 +1,25 @@
 {
+  "productName": "Pagewright",
+  "mainBinaryName": "pagewright",
+  "app": {
+    "windows": [
+      {
+        "title": "Pagewright",
+        "width": 1180,
+        "height": 800,
+        "minWidth": 720,
+        "minHeight": 520,
+        "resizable": true
+      }
+    ]
+  },
   "bundle": {
+    "icon": [
+      "icons-desktop/32x32.png",
+      "icons-desktop/128x128.png",
+      "icons-desktop/128x128@2x.png",
+      "icons-desktop/icon.png"
+    ],
     "fileAssociations": [
       {
         "ext": ["epub"],
@@ -7,7 +27,23 @@
         "description": "EPUB e-book",
         "mimeType": "application/epub+zip",
         "role": "Viewer"
+      },
+      {
+        "ext": ["pdf"],
+        "name": "PDF document",
+        "description": "PDF document",
+        "mimeType": "application/pdf",
+        "role": "Editor"
       }
-    ]
+    ],
+    "linux": {
+      "deb": {
+        "depends": ["libwebkit2gtk-4.1-0", "libgtk-3-0"],
+        "desktopTemplate": "linux/pagewright.desktop",
+        "files": {
+          "/usr/share/applications/org.ficshelf.app.desktop": "linux/org.ficshelf.app.desktop"
+        }
+      }
+    }
   }
 }

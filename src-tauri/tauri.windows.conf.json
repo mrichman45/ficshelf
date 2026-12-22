@@ -1,5 +1,20 @@
 {
+  "productName": "Pagewright",
+  "mainBinaryName": "pagewright",
+  "app": {
+    "windows": [
+      {
+        "title": "Pagewright",
+        "width": 1180,
+        "height": 800,
+        "minWidth": 720,
+        "minHeight": 520,
+        "resizable": true
+      }
+    ]
+  },
   "bundle": {
+    "icon": ["icons-desktop/icon.ico"],
     "fileAssociations": [
       {
         "ext": ["epub"],
@@ -7,7 +22,19 @@
         "description": "EPUB e-book",
         "mimeType": "application/epub+zip",
         "role": "Viewer"
+      },
+      {
+        "ext": ["pdf"],
+        "name": "PDF document",
+        "description": "PDF document",
+        "mimeType": "application/pdf",
+        "role": "Editor"
       }
-    ]
+    ],
+    "windows": {
+      "nsis": {
+        "installerHooks": "windows/hooks.nsh"
+      }
+    }
   }
 }

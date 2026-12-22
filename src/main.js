@@ -13,6 +13,39 @@ pdfjs.GlobalWorkerOptions.workerSrc = pdfWorker;
 // content:// links rather than paths, there is no keyboard or right-click,
 // and there is no system keyring to keep a password in.
 const IS_ANDROID = /android/i.test(navigator.userAgent);
+
+/// On computers this program is Pagewright (this library and the PDF editor
+/// in one); the Android app is FicShelf. Text is written once, as FicShelf,
+/// and every piece of it that reaches the screen, from here or from the
+/// backend's messages, is shown under the right name.
+const APP_NAME = IS_ANDROID ? "FicShelf" : "Pagewright";
+if (!IS_ANDROID) {
+  const ATTRS = ["title", "aria-label", "placeholder", "alt"];
+  const fixText = (n) => {
+    if (n.nodeValue.includes("FicShelf")) n.nodeValue = n.nodeValue.replaceAll("FicShelf", "Pagewright");
+  };
+  const fixEl = (el) => {
+    for (const a of ATTRS) {
+      const v = el.getAttribute(a);
+      if (v && v.includes("FicShelf")) el.setAttribute(a, v.replaceAll("FicShelf", "Pagewright"));
+    }
+  };
+  const fixTree = (root) => {
+    if (root.nodeType === Node.TEXT_NODE) return fixText(root);
+    if (root.nodeType !== Node.ELEMENT_NODE) return;
+    fixEl(root);
+    const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+    for (let n = w.nextNode(); n; n = w.nextNode()) n.nodeType === Node.TEXT_NODE ? fixText(n) : fixEl(n);
+  };
+  fixTree(document.documentElement);
+  new MutationObserver((changes) => {
+    for (const c of changes) {
+      if (c.type === "characterData") fixText(c.target);
+      else if (c.type === "attributes") fixEl(c.target);
+      else c.addedNodes.forEach(fixTree);
+    }
+  }).observe(document.documentElement, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ATTRS });
+}
 document.documentElement.classList.toggle("android", IS_ANDROID);
 
 const $ = (sel) => document.querySelector(sel);
@@ -428,7 +461,7 @@ function busy(el, on, fraction) {
 // so questions go through the dialog plugin, which works everywhere.
 async function confirmAsk(message) {
   try {
-    return await ask(message, { title: "FicShelf", kind: "warning" });
+    return await ask(message, { title: APP_NAME, kind: "warning" });
   } catch {
     return window.confirm(message);
   }
@@ -5917,7 +5950,7 @@ $("#reader-pagewright").addEventListener("click", async () => {
   if (!book) return;
   try {
     await call("edit_in_pagewright", { id: book.id });
-    toast(`Opened “${book.title}” in Pagewright. Open it here again after saving to see your changes.`);
+    toast(`Opened “${book.title}” in the PDF editor. Open it here again after saving to see your changes.`);
   } catch {
     /* call() showed why */
   }
