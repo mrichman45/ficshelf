@@ -3246,23 +3246,64 @@ impl App {
                             }
                             _ => {
                                 if ui.add_enabled(!d.read_only, egui::Button::new(format!("{}  Bookmark This Page", ic::PLUS))).clicked() { mark = Some(Modal::Bookmark { index: None, title: format!("Page {}", d.page + 1) }); }
-                                let (mut go, mut del) = (None, None);
+                                let (mut go, mut del, mut shift, mut aim) = (None, None, None, None);
                                 if d.outline.len() > 5 { ui.add(egui::TextEdit::singleline(&mut self.find_mark).hint_text("Search bookmarks").desired_width(f32::INFINITY)); } else { self.find_mark.clear(); }
                                 let low = self.find_mark.trim().to_lowercase();
+                                let depths: Vec<usize> = d.outline.iter().map(|o| o.depth).collect();
+                                // Dragging reorders; only the whole list, so a search hides no gaps.
+                                let can_drag = !d.read_only && low.is_empty();
+                                if can_drag && d.outline.len() > 1 { ui.label(RichText::new("Drag to reorder; drop onto one to put it inside.").color(theme::muted(ui)).small()); }
+                                let here = d.page;
                                 egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| for (n, o) in d.outline.iter().enumerate().filter(|o| low.is_empty() || o.1.title.to_lowercase().contains(&low)) {
-                                    ui.horizontal(|ui| {
+                                    let row = ui.horizontal(|ui| {
                                         ui.add_space(o.depth as f32 * 14.);
-                                        let r = ui.add(egui::Button::new(short(&o.title, 60)).frame(false).wrap_mode(egui::TextWrapMode::Extend));
+                                        let mut r = ui.add(egui::Button::new(short(&o.title, 60)).frame(false).wrap_mode(egui::TextWrapMode::Extend));
+                                        if can_drag {
+                                            r = r.interact(egui::Sense::click_and_drag());
+                                            r.dnd_set_drag_payload(n);
+                                            if r.dragged() { ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing); }
+                                        }
                                         if r.clicked() { go = o.page; }
                                         if !d.read_only { r.context_menu(|ui| {
                                             if ui.button("Rename").clicked() { mark = Some(Modal::Bookmark { index: Some(n), title: o.title.clone() }); ui.close_menu(); }
+                                            if ui.button(format!("Point to This Page ({})", here + 1)).on_hover_text("Make this bookmark go to the page you are on").clicked() { aim = Some(n); ui.close_menu(); }
+                                            ui.separator();
+                                            let (prev, next, parent) = (bookmark_prev(&depths, n), bookmark_next(&depths, n), bookmark_parent(&depths, n));
+                                            if ui.add_enabled(prev.is_some(), egui::Button::new("Move Up")).clicked() { shift = prev.map(|p| (n, p, structure::Place::Before)); ui.close_menu(); }
+                                            if ui.add_enabled(next.is_some(), egui::Button::new("Move Down")).clicked() { shift = next.map(|x| (n, x, structure::Place::After)); ui.close_menu(); }
+                                            if ui.add_enabled(prev.is_some(), egui::Button::new("Indent")).on_hover_text("Put it inside the bookmark above").clicked() { shift = prev.map(|p| (n, p, structure::Place::Inside)); ui.close_menu(); }
+                                            if ui.add_enabled(parent.is_some(), egui::Button::new("Outdent")).on_hover_text("Take it out of the bookmark it is in").clicked() { shift = parent.map(|p| (n, p, structure::Place::After)); ui.close_menu(); }
+                                            ui.separator();
                                             if ui.button("Delete").clicked() { del = Some(n); ui.close_menu(); }
                                         }); }
                                     });
+                                    if can_drag {
+                                        // The whole row takes drops: its top and bottom quarters place before or
+                                        // after it, the middle puts the dragged one inside.
+                                        let rect = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), row.response.rect.y_range());
+                                        let zone = ui.interact(rect, ui.id().with(("bookmark-drop", n)), egui::Sense::hover());
+                                        let place = |y: f32| if y < rect.top() + rect.height() * 0.25 { structure::Place::Before } else if y > rect.bottom() - rect.height() * 0.25 { structure::Place::After } else { structure::Place::Inside };
+                                        if let (Some(from), Some(pos)) = (zone.dnd_hover_payload::<usize>(), ui.ctx().pointer_hover_pos()) {
+                                            if *from != n {
+                                                let stroke = egui::Stroke::new(2., theme::ACCENT);
+                                                let left = rect.left() + o.depth as f32 * 14.;
+                                                match place(pos.y) {
+                                                    structure::Place::Before => { ui.painter().hline(left..=rect.right(), rect.top(), stroke); }
+                                                    structure::Place::After => { ui.painter().hline(left..=rect.right(), rect.bottom(), stroke); }
+                                                    structure::Place::Inside => { ui.painter().rect_stroke(rect.shrink2(vec2(2., 0.)), 4., stroke, egui::StrokeKind::Inside); }
+                                                }
+                                            }
+                                        }
+                                        if let (Some(from), Some(pos)) = (zone.dnd_release_payload::<usize>(), ui.ctx().pointer_interact_pos()) {
+                                            if *from != n { shift = Some((*from, n, place(pos.y))); }
+                                        }
+                                    }
                                 });
                                 if d.outline.is_empty() { ui.label(RichText::new("No bookmarks yet.").color(theme::muted(ui))); }
                                 if let Some(p) = go { d.go(p); }
                                 if let Some(n) = del { if let Err(e) = d.op(None, |x| x.restructure(|y| structure::delete_bookmark(y, n))) { acts.push(Act::Fail(cli::explain(&e))); } }
+                                if let Some((n, to, place)) = shift { if let Err(e) = d.op(None, |x| x.restructure(|y| structure::move_bookmark(y, n, to, place))) { acts.push(Act::Fail(cli::explain(&e))); } }
+                                if let Some(n) = aim { if let Err(e) = d.op(None, |x| x.restructure(|y| structure::set_bookmark_page(y, n, here))) { acts.push(Act::Fail(cli::explain(&e))); } }
                             }
                         }
                     });
@@ -3328,4 +3369,21 @@ fn ficshelf_exe() -> Option<&'static std::path::Path> {
         }
         places.into_iter().find(|p| p.is_file())
     }).as_deref()
+}
+
+/// In a bookmark list given by depths (top to bottom, nested ones included): the one just
+/// above `n` at its own level, inside the same bookmark.
+pub(crate) fn bookmark_prev(depths: &[usize], n: usize) -> Option<usize> {
+    let d = *depths.get(n)?;
+    (0..n).rev().take_while(|k| depths[*k] >= d).find(|k| depths[*k] == d)
+}
+/// The one just below `n` at its own level, inside the same bookmark.
+pub(crate) fn bookmark_next(depths: &[usize], n: usize) -> Option<usize> {
+    let d = *depths.get(n)?;
+    (n + 1..depths.len()).take_while(|k| depths[*k] >= d).find(|k| depths[*k] == d)
+}
+/// The bookmark `n` is inside, if any.
+pub(crate) fn bookmark_parent(depths: &[usize], n: usize) -> Option<usize> {
+    let d = *depths.get(n)?;
+    (0..n).rev().find(|k| depths[*k] + 1 == d).filter(|_| d > 0)
 }

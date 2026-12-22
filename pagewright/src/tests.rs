@@ -582,6 +582,46 @@ fn header_whose_text_is_already_gone_can_be_removed() {
     assert!(tools::set_layer(&mut p, "header", "x", None).is_err());
 }
 #[test]
+fn bookmarks_move_nest_and_repoint() {
+    use crate::structure::{add_bookmark, move_bookmark, set_bookmark_page, Place};
+    let _g = lock();
+    let mut p = basic();
+    p.restructure(|d| { add_bookmark(d, None, "A", 0)?; add_bookmark(d, None, "B", 1)?; add_bookmark(d, None, "C", 2) }).unwrap();
+    let list = |p: &Pdf| again(p).outline().into_iter().map(|o| format!("{}{}{}", "  ".repeat(o.depth), o.title, o.page.map(|n| n.to_string()).unwrap_or_default())).collect::<Vec<_>>();
+    assert_eq!(list(&p), ["A0", "B1", "C2"]);
+    // Reorder: C before A
+    p.restructure(|d| move_bookmark(d, 2, 0, Place::Before)).unwrap();
+    assert_eq!(list(&p), ["C2", "A0", "B1"]);
+    // Nest: B inside A, then C inside A too (after B)
+    p.restructure(|d| move_bookmark(d, 2, 1, Place::Inside)).unwrap();
+    assert_eq!(list(&p), ["C2", "A0", "  B1"]);
+    p.restructure(|d| move_bookmark(d, 0, 1, Place::Inside)).unwrap();
+    assert_eq!(list(&p), ["A0", "  B1", "  C2"]);
+    // Not into itself or its own bookmarks
+    assert!(p.restructure(|d| move_bookmark(d, 0, 1, Place::Inside)).is_err());
+    assert_eq!(list(&p), ["A0", "  B1", "  C2"]);
+    // Out again: C after A, at the top level
+    p.restructure(|d| move_bookmark(d, 2, 0, Place::After)).unwrap();
+    assert_eq!(list(&p), ["A0", "  B1", "C2"]);
+    // Moving a bookmark takes the ones inside it along
+    p.restructure(|d| move_bookmark(d, 0, 2, Place::After)).unwrap();
+    assert_eq!(list(&p), ["C2", "A0", "  B1"]);
+    // Point B at another page
+    p.restructure(|d| set_bookmark_page(d, 2, 2)).unwrap();
+    assert_eq!(list(&p), ["C2", "A0", "  B2"]);
+}
+#[test]
+fn bookmark_neighbours() {
+    use crate::ui::{bookmark_next, bookmark_parent, bookmark_prev};
+    // A, A1, A2, B, B1
+    let d = [0, 1, 1, 0, 1];
+    assert_eq!((bookmark_prev(&d, 0), bookmark_next(&d, 0), bookmark_parent(&d, 0)), (None, Some(3), None));
+    assert_eq!((bookmark_prev(&d, 1), bookmark_next(&d, 1), bookmark_parent(&d, 1)), (None, Some(2), Some(0)));
+    assert_eq!((bookmark_prev(&d, 2), bookmark_next(&d, 2), bookmark_parent(&d, 2)), (Some(1), None, Some(0)));
+    assert_eq!((bookmark_prev(&d, 3), bookmark_next(&d, 3), bookmark_parent(&d, 3)), (Some(0), None, None));
+    assert_eq!((bookmark_prev(&d, 4), bookmark_next(&d, 4), bookmark_parent(&d, 4)), (None, None, Some(3)));
+}
+#[test]
 fn radio_required_and_sums() {
     use crate::structure::*;
     let _g = lock();
