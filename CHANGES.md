@@ -2,6 +2,10 @@
 
 Each release's section here is shown at the top of its page on GitHub.
 
+## 3.0.1
+
+- **Headers and footers in the PDF editor:** **Remove** no longer fails over and over with "There is nothing of that kind here that Pagewright added". That happened when a header's text had already been taken off another way, for example from the panel's list of headers found on the pages. Pressing Remove now clears it.
+
 ## 3.0.0
 
 **On computers, FicShelf is now Pagewright**: the Pagewright PDF editor and your FicShelf library in one program. The Android app is still FicShelf.
