@@ -509,8 +509,12 @@ impl App {
     fn open_in_ficshelf(&mut self) {
         let Some(d) = self.doc() else { return };
         let (path, dirty) = (d.path.clone(), d.dirty);
-        let Some(path) = path else { return self.say("Save this PDF first, then open it in FicShelf.") };
-        if dirty { return self.say("Save your changes first, then open it in FicShelf."); }
+        let lib = if crate::host().is_some() { "the library" } else { "FicShelf" };
+        let Some(path) = path else { return self.say(format!("Save this PDF first, then open it in {lib}.")) };
+        if dirty { return self.say(format!("Save your changes first, then open it in {lib}.")); }
+        if crate::host().is_some() {
+            return if crate::open_library(Some(&path), &[]) { self.say("Opened in the library.") } else { self.fail("Could not open the library.") };
+        }
         let Some(exe) = ficshelf_exe() else { return };
         let mut cmd = std::process::Command::new(exe);
         cmd.arg(&path);
@@ -1803,7 +1807,9 @@ impl App {
                     ui.separator();
                     if big(ui, ic::BOOKMARK_SIMPLE, "Bookmarks", side == Side::Outline, true) { let d = self.doc().unwrap(); d.side = if side == Side::Outline { Side::None } else { Side::Outline }; }
                     if big(ui, if self.voice.is_some() { ic::STOP } else { ic::SPEAKER_HIGH }, if self.voice.is_some() { "Stop" } else { "Read Aloud" }, self.voice.is_some(), true) { self.read_aloud(); }
-                    if ficshelf_exe().is_some() && big(ui, ic::BOOKS, "Open In FicShelf", false, true) { self.open_in_ficshelf(); }
+                    if crate::host().is_some() {
+                        if big(ui, ic::BOOKS, "Open In Library", false, true) { self.open_in_ficshelf(); }
+                    } else if ficshelf_exe().is_some() && big(ui, ic::BOOKS, "Open In FicShelf", false, true) { self.open_in_ficshelf(); }
                     m(ui, &[(ic::CAMERA, "Snapshot", Mode::Snapshot)]);
                     if big(ui, ic::STACK, "Layers", false, !ro) { self.open_layers(); }
                 }

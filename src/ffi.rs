@@ -276,6 +276,17 @@ fn candidates() -> Result<Vec<PathBuf>, String> {
 fn candidates() -> Result<Vec<PathBuf>, String> {
     let name = "libpdfium.so";
     let mut v = vec![];
+    #[cfg(feature = "embedded")]
+    {
+        const SO: &[u8] = include_bytes!("../vendor/linux/libpdfium.so");
+        let dir = dirs::data_local_dir().unwrap_or_else(std::env::temp_dir).join("pagewright");
+        let path = dir.join(format!("pdfium-{}.so", env!("CARGO_PKG_VERSION")));
+        if !std::fs::read(&path).is_ok_and(|d| d == SO) {
+            let tmp = dir.join(format!("pdfium-{}.part", std::process::id()));
+            let _ = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&tmp, SO)).and_then(|_| std::fs::rename(&tmp, &path));
+        }
+        v.push(path);
+    }
     if let Some(p) = std::env::var_os("PAGEWRIGHT_PDFIUM") {
         v.push(PathBuf::from(p));
     }

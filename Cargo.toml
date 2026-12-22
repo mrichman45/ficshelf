@@ -5,6 +5,12 @@ edition = "2021"
 description = "Offline PDF editor and toolbox"
 license = "MIT"
 
+[features]
+# Built into another program's executable (the Pagewright that includes
+# FicShelf's library): no Windows resource of its own, and PDFium carried
+# inside on Linux too. See lib.rs, embed().
+embedded = []
+
 [dependencies]
 anyhow = "1"
 libloading = "0.8"

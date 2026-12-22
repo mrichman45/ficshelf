@@ -582,6 +582,9 @@ impl App {
                     if ui.add(theme::primary(format!("{}  Open a PDF", ic::FOLDER_OPEN)).min_size(vec2(170., 44.))).clicked() {
                         self.pick(Pick::Open);
                     }
+                    if crate::host().is_some() && ui.add(egui::Button::new(format!("{}  Library", ic::BOOKS)).min_size(vec2(130., 44.))).on_hover_text("Your books: EPUBs, comics and PDFs to read").clicked() && !crate::open_library(None, &[]) {
+                        self.fail("Could not open the library.");
+                    }
                     ui.add_space(6.);
                     ui.label(RichText::new("or drop files anywhere. Everything stays on this computer.").color(theme::muted(ui)));
                 });
