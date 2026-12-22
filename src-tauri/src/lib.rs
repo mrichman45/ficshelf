@@ -3323,6 +3323,9 @@ fn ao3_cooldown(state: State<'_, AppState>) -> Option<Ao3Cooldown> {
 
 const RELEASES_API: &str = "https://api.github.com/repos/mrichman45/ficshelf/releases/latest";
 const RELEASES_PAGE: &str = "https://github.com/mrichman45/ficshelf/releases";
+/// FicShelf and Pagewright together; see selfupdate::readwright_version.
+const READWRIGHT_API: &str = "https://api.github.com/repos/mrichman45/readwright/releases/latest";
+const READWRIGHT_PAGE: &str = "https://github.com/mrichman45/readwright/releases";
 
 #[derive(Serialize)]
 struct AppUpdate {
@@ -3334,14 +3337,24 @@ struct AppUpdate {
     /// The file for this kind of device, when there is one to fetch
     /// directly (the APK on a phone, the installer on Windows).
     download: Option<String>,
+    /// What is being updated: "FicShelf", or "Readwright" when FicShelf
+    /// came in that package.
+    product: &'static str,
 }
 
 /// Ask GitHub (never AO3) for FicShelf's latest release. One small request,
 /// made at most once a day by the front end, or when asked.
 #[tauri::command]
 async fn check_app_update(app: tauri::AppHandle) -> Result<AppUpdate, String> {
+    if let Some(current) = selfupdate::readwright_version() {
+        let v = latest_release(READWRIGHT_API).await?;
+        let latest = v["tag_name"].as_str().unwrap_or("").trim_start_matches('v').to_string();
+        let page = v["html_url"].as_str().unwrap_or(READWRIGHT_PAGE).to_string();
+        let download = if cfg!(target_os = "windows") { release_asset(&v, "-Setup.exe") } else { None };
+        return Ok(AppUpdate { newer: util::version_newer(&latest, &current), current, latest, page, download, product: "Readwright" });
+    }
     let current = app.package_info().version.to_string();
-    let v = latest_release().await?;
+    let v = latest_release(RELEASES_API).await?;
     let latest = v["tag_name"].as_str().unwrap_or("").trim_start_matches('v').to_string();
     let page = v["html_url"].as_str().unwrap_or(RELEASES_PAGE).to_string();
     let wanted = if cfg!(target_os = "android") {
@@ -3352,7 +3365,7 @@ async fn check_app_update(app: tauri::AppHandle) -> Result<AppUpdate, String> {
         None // Linux: the release page, for the right package
     };
     let download = wanted.and_then(|suffix| release_asset(&v, suffix));
-    Ok(AppUpdate { newer: util::version_newer(&latest, &current), current, latest, page, download })
+    Ok(AppUpdate { newer: util::version_newer(&latest, &current), current, latest, page, download, product: "FicShelf" })
 }
 
 fn release_asset(v: &serde_json::Value, suffix: &str) -> Option<String> {
@@ -3362,15 +3375,15 @@ fn release_asset(v: &serde_json::Value, suffix: &str) -> Option<String> {
     })
 }
 
-/// The newest FicShelf release, from GitHub.
-async fn latest_release() -> Result<serde_json::Value, String> {
+/// The newest release at a GitHub releases API address.
+async fn latest_release(api: &str) -> Result<serde_json::Value, String> {
     let client = reqwest::Client::builder()
         .user_agent(concat!("FicShelf/", env!("CARGO_PKG_VERSION"), " (update check)"))
         .timeout(std::time::Duration::from_secs(20))
         .build()
         .map_err(err)?;
     let resp = client
-        .get(RELEASES_API)
+        .get(api)
         .header(reqwest::header::ACCEPT, "application/vnd.github+json")
         .send()
         .await
@@ -3409,7 +3422,7 @@ async fn install_update(app: tauri::AppHandle) -> Result<(), String> {
     use tauri::Emitter;
     let k = selfupdate::kind();
     let suffix = selfupdate::asset_suffix(&k).ok_or("this copy of FicShelf can't update itself; use the release page")?;
-    let v = latest_release().await?;
+    let v = latest_release(RELEASES_API).await?;
     let latest = v["tag_name"].as_str().unwrap_or("").trim_start_matches('v').to_string();
     let url = release_asset(&v, suffix).ok_or("the newest release has no file for this computer yet")?;
     let name = url.rsplit('/').next().unwrap_or("update").to_string();

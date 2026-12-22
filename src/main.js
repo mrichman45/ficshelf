@@ -7637,7 +7637,7 @@ async function checkForNewVersion({ quiet }) {
   if (!quiet) $("#about-status").textContent = `FicShelf ${u.latest} is available.`;
   // "Later" on this version keeps it quiet until the next one.
   if (quiet && pref("updateDismissed", "") === u.latest) return;
-  $("#app-update-text").textContent = `FicShelf ${u.latest} is available (you have ${u.current}).`;
+  $("#app-update-text").textContent = `${u.product || "FicShelf"} ${u.latest} is available (you have ${u.current}).`;
   $("#app-update").dataset.version = u.latest;
   $("#app-update").dataset.download = u.download || u.page;
   $("#app-update").dataset.page = u.page;
@@ -7696,7 +7696,7 @@ async function openUpdateDialog() {
     return;
   }
   if (selfUpdate.kind === "manual" || IS_ANDROID) {
-    $("#update-status").textContent = `FicShelf ${u.latest} is available (you have ${u.current}). Download it from the release page.`;
+    $("#update-status").textContent = `${u.product || "FicShelf"} ${u.latest} is available (you have ${u.current}). Download it from the release page.`;
     return;
   }
   const how = {

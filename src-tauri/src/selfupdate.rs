@@ -27,7 +27,24 @@ pub enum Kind {
     Manual,
 }
 
+/// The Readwright version, when this FicShelf came with Readwright (FicShelf
+/// and Pagewright in one package). Readwright's AppImage says so in
+/// READWRIGHT; its other installs put a `readwright` file holding the
+/// version beside the program. Such a copy is updated by updating Readwright,
+/// never by FicShelf's own installers, which would replace or duplicate it.
+pub fn readwright_version() -> Option<String> {
+    if let Some(v) = std::env::var("READWRIGHT").ok().filter(|v| !v.trim().is_empty()) {
+        return Some(v.trim().to_string());
+    }
+    let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
+    let v = std::fs::read_to_string(exe.parent()?.join("readwright")).ok()?;
+    Some(v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
 pub fn kind() -> Kind {
+    if readwright_version().is_some() {
+        return Kind::Manual;
+    }
     if cfg!(target_os = "windows") {
         return Kind::Windows;
     }
