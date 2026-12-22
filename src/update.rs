@@ -96,6 +96,13 @@ fn readwright_version() -> Option<String> {
 
 /// The newest release, if it is newer than this one
 pub fn check() -> Result<Option<Release>> {
+    if crate::host().is_some() {
+        // One program: the library's updater installs the new version of both.
+        if crate::open_library(None, &["--update"]) {
+            bail!("Pagewright's library window is checking for updates; it updates the PDF editor too.");
+        }
+        bail!("Updates are checked in the library: open it and choose Check for updates.");
+    }
     let suite = readwright_version();
     let repo = if suite.is_some() { "mrichman45/readwright" } else { REPO };
     let out = curl()
