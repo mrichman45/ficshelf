@@ -16,9 +16,13 @@ PREFIX=/usr/local
 APP_ID=org.ficshelf.app
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Pagewright, the PDF editor and this library in one. A build here names it
-# pagewright; the release tarball keeps FicShelf's old path, ficshelf.
+# pagewright. The release tarball keeps FicShelf's old path, ficshelf; in a
+# source folder that file is an earlier build of FicShelf alone, so it is
+# never used there (a failed build must not install a stale program).
 BIN="$HERE/src-tauri/target/release/pagewright"
-[[ -x "$BIN" ]] || BIN="$HERE/src-tauri/target/release/ficshelf"
+if [[ ! -d "$HERE/src-tauri/src" && ! -x "$BIN" ]]; then
+  BIN="$HERE/src-tauri/target/release/ficshelf"
+fi
 ICONS="$HERE/src-tauri/icons-desktop"
 APPS="$PREFIX/share/applications"
 HICOLOR="$PREFIX/share/icons/hicolor"
