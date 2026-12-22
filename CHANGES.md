@@ -2,6 +2,14 @@
 
 Each release's section here is shown at the top of its page on GitHub.
 
+## 2.5.0
+
+- **Double-click an EPUB** to open it in FicShelf (Linux and Windows). If it isn't in your library, the reader shows **Add to library**; until you press it, nothing about the book is kept. Adding it keeps your place. If FicShelf is already open, the book opens there.
+- **Edit in Pagewright**: in the PDF reader, **⋮ → Edit in Pagewright** opens the file in Pagewright, the PDF editor, when it's installed. PDFs double-clicked in the file manager now go to Pagewright.
+- **Readwright**: FicShelf and Pagewright together in one install. A FicShelf that came with Readwright gets its updates from Readwright.
+- **Page numbers are much faster** for books split into many files: a Bible-sized book with a file per chapter numbers its pages in about 30 seconds instead of over two minutes.
+- Fixed: memory crept up with every book opened, until FicShelf was restarted.
+
 ## 2.4.0
 
 FanFiction.net and Wattpad, the honest way: FicShelf doesn't download from either (FanFiction.net sits behind a bot check, and Wattpad only allows reading in a browser or its app), but it keeps track of them.
