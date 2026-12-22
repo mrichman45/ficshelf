@@ -896,6 +896,56 @@ pub fn rename_bookmark(doc: &mut Document, n: usize, title: &str) -> Result<()> 
     doc.get_object_mut(id)?.as_dict_mut()?.set("Title", text(title));
     Ok(())
 }
+/// Where a moved bookmark goes, next to another one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Place {
+    Before,
+    After,
+    /// As the last bookmark inside it
+    Inside,
+}
+/// Move bookmark `n`, with the bookmarks inside it, before, after or into bookmark `to`.
+/// Numbers count bookmarks top to bottom as listed, nested ones included.
+pub fn move_bookmark(doc: &mut Document, n: usize, to: usize, place: Place) -> Result<()> {
+    let list = marks(doc);
+    let (id, from) = *list.get(n).ok_or_else(|| anyhow!("That bookmark is gone."))?;
+    let (target, target_parent) = *list.get(to).ok_or_else(|| anyhow!("That bookmark is gone."))?;
+    if id == target {
+        return Ok(());
+    }
+    // Never into itself, or into a bookmark inside it.
+    let parent_of = |x: ObjectId| list.iter().find(|m| m.0 == x).map(|m| m.1);
+    let mut up = Some(target);
+    while let Some(u) = up {
+        if u == id {
+            anyhow::bail!("A bookmark can't go inside itself.");
+        }
+        up = parent_of(u);
+    }
+    relink(doc, from, &siblings(&list, from).into_iter().filter(|k| *k != id).collect::<Vec<_>>())?;
+    let (parent, mut kids) = match place {
+        Place::Inside => (target, siblings(&list, target)),
+        _ => (target_parent, siblings(&list, target_parent)),
+    };
+    kids.retain(|k| *k != id);
+    let at = match place {
+        Place::Inside => kids.len(),
+        Place::Before => kids.iter().position(|k| *k == target).unwrap_or(0),
+        Place::After => kids.iter().position(|k| *k == target).map(|p| p + 1).unwrap_or(kids.len()),
+    };
+    kids.insert(at, id);
+    relink(doc, parent, &kids)
+}
+/// Point bookmark `n` at a page (counted from 0), the whole page in view.
+pub fn set_bookmark_page(doc: &mut Document, n: usize, page: usize) -> Result<()> {
+    let id = marks(doc).get(n).ok_or_else(|| anyhow!("That bookmark is gone."))?.0;
+    let dest = vec![page_id(doc, page)?.into(), "Fit".into()];
+    let d = doc.get_object_mut(id)?.as_dict_mut()?;
+    // A bookmark goes either to its Dest or runs its action; the new page must win.
+    d.remove(b"A");
+    d.set("Dest", dest);
+    Ok(())
+}
 pub fn delete_bookmark(doc: &mut Document, n: usize) -> Result<()> {
     let list = marks(doc);
     let (id, parent) = *list.get(n).ok_or_else(|| anyhow!("That bookmark is gone."))?;
