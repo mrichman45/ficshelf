@@ -1,0 +1,15 @@
+# smithay-clipboard 0.7.3 (MIT), plus src/dnd.rs and the hooks in state.rs that report file drags.
+[package]
+name = "smithay-clipboard"
+version = "0.7.3"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+libc = "0.2.149"
+sctk = { package = "smithay-client-toolkit", version = "0.20.0", default-features = false, features = ["calloop"] }
+wayland-backend = { version = "0.3.5", default-features = false, features = ["client_system"] }
+
+[features]
+default = ["dlopen"]
+dlopen = ["wayland-backend/dlopen"]

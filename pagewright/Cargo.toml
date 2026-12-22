@@ -1,0 +1,81 @@
+[package]
+name = "pagewright"
+version = "0.8.13"
+edition = "2021"
+description = "Offline PDF editor and toolbox"
+license = "MIT"
+
+[features]
+# Built into another program's executable (the Pagewright that includes
+# FicShelf's library): no Windows resource of its own, and PDFium carried
+# inside on Linux too. See lib.rs, embed().
+embedded = []
+
+[dependencies]
+anyhow = "1"
+libloading = "0.8"
+eframe = { version = "0.31", default-features = false, features = ["glow", "x11", "wayland", "default_fonts"] }
+egui = "0.31"
+egui-winit = { version = "0.31", default-features = false, features = ["clipboard", "links", "x11", "wayland"] }
+winit = "0.30"
+raw-window-handle = "0.6"
+softbuffer = "0.4"
+egui-phosphor = "0.9"
+rfd = "0.15"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif", "tiff"] }
+lopdf = { version = "0.38", default-features = false }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+log = "0.4"
+dirs = "6"
+open = "5"
+ab_glyph = "0.2"
+rand = "0.9"
+flate2 = "1"
+regex-lite = "0.1"
+fontdb = "0.23"
+ttf-parser = "0.25"
+rsa = "0.9"
+sha2 = { version = "0.10", features = ["oid"] }
+p12-keystore = "0.1"
+sha1 = { version = "0.10", features = ["oid"] }
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
+p384 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
+rustls-native-certs = "0.8"
+spellbook = "0.4"
+rustybuzz = "0.20"
+zune-heic = "0.5"
+mail-parser = "0.11"
+cfb = "0.10"
+mobi = "0.8"
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+tiny-skia = { version = "0.11", default-features = false, features = ["std"] }
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
+des = "0.8"
+boa_engine = { version = "0.22", default-features = false, features = ["annex-b"] }
+unicode-bidi = "0.3"
+docxide-pdf = { version = "=0.23.0", default-features = false }
+office2pdf = { version = "=0.11.1", default-features = false }
+calamine = "0.40"
+memmap2 = "0.9"
+memchr = "2"
+html5ever = "0.39"
+markup5ever_rcdom = "0.39"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+smithay-clipboard = "0.7.3"
+x11rb = "0.13"
+
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_Controls_Dialogs", "Win32_Storage_Xps", "Win32_System_Memory", "Win32_System_Console", "Win32_UI_WindowsAndMessaging"] }
+
+[build-dependencies]
+winresource = "0.1"
+
+# Small first: one program, with speed kept where pictures are read, written and drawn.
+
+# Build settings (profiles) and crate patches live in src-tauri/Cargo.toml,
+# the top-level project: Cargo ignores them here.
