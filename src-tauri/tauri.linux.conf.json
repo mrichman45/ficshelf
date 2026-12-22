@@ -7,13 +7,6 @@
         "description": "EPUB e-book",
         "mimeType": "application/epub+zip",
         "role": "Viewer"
-      },
-      {
-        "ext": ["pdf"],
-        "name": "PDF document",
-        "description": "PDF document",
-        "mimeType": "application/pdf",
-        "role": "Viewer"
       }
     ]
   }
