@@ -1,0 +1,3218 @@
+use crate::parser::xml_util::OOXML_XML_VERSION;
+use std::collections::HashMap;
+use std::io::{Cursor, Read, Seek};
+
+use crate::error::ConvertWarning;
+use crate::ir::{
+    Block, Color, ColumnLayout, FloatingTableFrame, FlowPage, FrameAlign, FrameAnchor, HFInline,
+    HeaderFooter, HeaderFooterFrame, HeaderFooterParagraph, HeaderFooterPicture, HeaderFooterShape,
+    HeaderFooterShapeContent, HorizontalRule, ImageData, Margins, PageNumbering, PageSize,
+    PositionedTab, PositionedTabAlignment, PositionedTabRelativeTo, Run, TabLeader, Table,
+    TextDirection, TextFrame, TextStyle, WrapMode,
+};
+
+use super::contexts::{
+    AnchorAxisPlacement, AnchorPlacement, DocxConversionContext, PictureCropContext, WrapContext,
+    doc_pr_states_hidden, horizontal_rule,
+};
+use super::media::extract_drawing_image;
+use super::tables::convert_table;
+use super::text::ThemeFonts;
+use super::{
+    DOC_DEFAULT_STYLE_ID, ImageMap, NumberingMap, ParagraphItem, ResolvedStyle, StyleMap,
+    TaggedElement, extract_column_layout_from_section_property, extract_paragraph_style,
+    extract_tab_stop_overrides, flatten_tracked_changes, get_paragraph_style_id, group_into_lists,
+    merge_paragraph_style, merge_text_style, read_zip_text, resolve_run_style,
+    word_compatible_paragraph_space_after_pt,
+};
+use crate::parser::units::twips_to_pt;
+
+/// Parsed header/footer assets addressed by relationship ID.
+#[derive(Default)]
+pub(super) struct HeaderFooterAssets {
+    headers: HashMap<String, HeaderFooter>,
+    footers: HashMap<String, HeaderFooter>,
+}
+
+pub(super) struct SectionHeaderFooterInputs<'a> {
+    pub(super) assets: &'a HeaderFooterAssets,
+    pub(super) inherited_header: Option<&'a HeaderFooter>,
+    pub(super) inherited_footer: Option<&'a HeaderFooter>,
+    /// The `first` stories the previous section passes on, whether or not it
+    /// showed them (issue #2224).
+    pub(super) inherited_first: &'a LinkedFirstStories,
+}
+
+/// A section's `first` header and footer as the next section links to them.
+///
+/// A section that omits a header or footer type links to the previous
+/// section's story of that type. This holds for `first` even through a section
+/// without `w:titlePg`, which keeps the story without showing it (issue #2224).
+#[derive(Debug, Clone, Default)]
+pub(super) struct LinkedFirstStories {
+    pub(super) header: Option<HeaderFooter>,
+    pub(super) footer: Option<HeaderFooter>,
+}
+
+/// What a header or footer paragraph resolves its unstated paragraph
+/// properties through.
+///
+/// A story's paragraphs take the same cascade the body's do, so the style map
+/// has to be built — which needs the docx-rs parse — before the parts are
+/// converted (issue #1195).
+#[derive(Clone, Copy)]
+pub(super) struct HeaderFooterStyleContext<'a> {
+    pub(super) style_map: &'a StyleMap,
+    pub(super) theme_fonts: &'a ThemeFonts,
+    /// Whether `word/styles.xml` declares `w:docDefaults/w:pPrDefault`, which
+    /// decides the `w:spacing w:after` an unstated gap falls back to
+    /// (issue #1085).
+    pub(super) paragraph_property_defaults_are_declared: bool,
+}
+
+#[derive(Clone, Copy)]
+enum SimpleFieldKind {
+    PageNumber,
+    TotalPages,
+}
+
+#[derive(Clone, Copy)]
+struct SimpleFieldMarker {
+    preceding_runs: usize,
+    cached_runs: usize,
+    kind: SimpleFieldKind,
+}
+
+fn scan_header_footer_relationships(
+    rels_xml: &str,
+) -> (HashMap<String, String>, HashMap<String, String>) {
+    let mut headers: HashMap<String, String> = HashMap::new();
+    let mut footers: HashMap<String, String> = HashMap::new();
+
+    for entry in crate::parser::xml_util::parse_relationships(rels_xml) {
+        let Some(relationship_type) = entry.rel_type else {
+            continue;
+        };
+
+        let full_path = if let Some(stripped) = entry.target.strip_prefix('/') {
+            stripped.to_string()
+        } else {
+            format!("word/{}", entry.target)
+        };
+
+        if relationship_type.ends_with("/header") {
+            headers.insert(entry.id, full_path);
+        } else if relationship_type.ends_with("/footer") {
+            footers.insert(entry.id, full_path);
+        }
+    }
+
+    (headers, footers)
+}
+
+pub(super) fn build_header_footer_assets<R: Read + Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    styles: HeaderFooterStyleContext<'_>,
+    warnings: &mut Vec<ConvertWarning>,
+) -> HeaderFooterAssets {
+    let rels_xml = match read_zip_text(archive, "word/_rels/document.xml.rels") {
+        Some(xml) => xml,
+        None => return HeaderFooterAssets::default(),
+    };
+    let (header_relationships, footer_relationships) = scan_header_footer_relationships(&rels_xml);
+    // A header part declares no theme of its own, so its anchored shapes'
+    // `<a:schemeClr>` fills borrow the document's (issue #961).
+    let theme_xml: Option<String> = read_zip_text(archive, "word/theme/theme1.xml");
+    let theme_colors: HashMap<String, Color> = theme_xml
+        .as_deref()
+        .map(crate::parser::drawingml::parse_theme_color_scheme)
+        .unwrap_or_default();
+    let styles_xml: Option<String> = read_zip_text(archive, "word/styles.xml");
+    let mut assets = HeaderFooterAssets::default();
+
+    for (relationship_id, path) in header_relationships {
+        let Some(xml) = read_zip_text(archive, &path) else {
+            continue;
+        };
+        let images = build_part_image_map(archive, &path, warnings);
+        let simple_fields = scan_simple_fields(&xml);
+        let horizontal_rules = scan_story_horizontal_rules(&xml);
+        let Ok(header) = <docx_rs::Header as docx_rs::FromXML>::from_xml(xml.as_bytes()) else {
+            continue;
+        };
+        let anchors = scan_hf_anchors(&xml, &theme_colors);
+        let mut conversion_context = DocxConversionContext::for_header_footer_story(
+            &xml,
+            styles_xml.as_deref(),
+            styles.style_map.contains_key(DOC_DEFAULT_STYLE_ID),
+            styles.paragraph_property_defaults_are_declared,
+            styles.theme_fonts.clone(),
+            theme_xml.as_deref(),
+        );
+        let hyperlinks: HashMap<String, String> = HashMap::new();
+        if let Some(converted) = convert_docx_header_with_context(
+            &header,
+            &images,
+            StoryParagraphMetadata {
+                bidi_paragraphs: &[],
+                simple_fields: &simple_fields,
+                horizontal_rules: &horizontal_rules,
+            },
+            &anchors,
+            styles,
+            &mut conversion_context,
+            &hyperlinks,
+        ) {
+            assets.headers.insert(relationship_id, converted);
+        }
+    }
+
+    for (relationship_id, path) in footer_relationships {
+        let Some(xml) = read_zip_text(archive, &path) else {
+            continue;
+        };
+        let images = build_part_image_map(archive, &path, warnings);
+        let bidi_paragraphs = scan_bidi_paragraphs(&xml);
+        let simple_fields = scan_simple_fields(&xml);
+        let horizontal_rules = scan_story_horizontal_rules(&xml);
+        let Ok(footer) = <docx_rs::Footer as docx_rs::FromXML>::from_xml(xml.as_bytes()) else {
+            continue;
+        };
+        let anchors = scan_hf_anchors(&xml, &theme_colors);
+        let mut conversion_context = DocxConversionContext::for_header_footer_story(
+            &xml,
+            styles_xml.as_deref(),
+            styles.style_map.contains_key(DOC_DEFAULT_STYLE_ID),
+            styles.paragraph_property_defaults_are_declared,
+            styles.theme_fonts.clone(),
+            theme_xml.as_deref(),
+        );
+        let hyperlinks: HashMap<String, String> = HashMap::new();
+        if let Some(converted) = convert_docx_footer_with_context(
+            &footer,
+            &images,
+            StoryParagraphMetadata {
+                bidi_paragraphs: &bidi_paragraphs,
+                simple_fields: &simple_fields,
+                horizontal_rules: &horizontal_rules,
+            },
+            &anchors,
+            styles,
+            &mut conversion_context,
+            &hyperlinks,
+        ) {
+            assets.footers.insert(relationship_id, converted);
+        }
+    }
+
+    assets
+}
+
+fn scan_simple_fields(xml: &str) -> Vec<Vec<SimpleFieldMarker>> {
+    let mut reader = quick_xml::Reader::from_str(xml);
+    let mut paragraphs: Vec<Vec<SimpleFieldMarker>> = Vec::new();
+    let mut paragraph_depth: usize = 0;
+    let mut simple_field_depth: usize = 0;
+    let mut direct_run_count: usize = 0;
+    let mut fields: Vec<SimpleFieldMarker> = Vec::new();
+
+    loop {
+        match reader.read_event() {
+            Ok(quick_xml::events::Event::Start(ref element)) => {
+                match element.local_name().as_ref() {
+                    b"p" => {
+                        paragraph_depth += 1;
+                        if paragraph_depth == 1 {
+                            direct_run_count = 0;
+                            fields.clear();
+                        }
+                    }
+                    b"fldSimple" if paragraph_depth == 1 => {
+                        if let Some(kind) = simple_field_kind(element) {
+                            fields.push(SimpleFieldMarker {
+                                preceding_runs: direct_run_count,
+                                cached_runs: 0,
+                                kind,
+                            });
+                        }
+                        simple_field_depth += 1;
+                    }
+                    b"r" if paragraph_depth == 1 && simple_field_depth == 0 => {
+                        direct_run_count += 1;
+                    }
+                    b"r" if paragraph_depth == 1 && simple_field_depth > 0 => {
+                        if let Some(field) = fields.last_mut() {
+                            field.cached_runs += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(quick_xml::events::Event::Empty(ref element)) => {
+                if element.local_name().as_ref() == b"fldSimple"
+                    && paragraph_depth == 1
+                    && let Some(kind) = simple_field_kind(element)
+                {
+                    fields.push(SimpleFieldMarker {
+                        preceding_runs: direct_run_count,
+                        cached_runs: 0,
+                        kind,
+                    });
+                }
+            }
+            Ok(quick_xml::events::Event::End(ref element)) => match element.local_name().as_ref() {
+                b"fldSimple" if paragraph_depth == 1 => {
+                    simple_field_depth = simple_field_depth.saturating_sub(1);
+                }
+                b"p" if paragraph_depth > 0 => {
+                    if paragraph_depth == 1 {
+                        paragraphs.push(std::mem::take(&mut fields));
+                    }
+                    paragraph_depth -= 1;
+                }
+                _ => {}
+            },
+            Ok(quick_xml::events::Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+
+    paragraphs
+}
+
+fn simple_field_kind(element: &quick_xml::events::BytesStart<'_>) -> Option<SimpleFieldKind> {
+    let instruction = element
+        .attributes()
+        .flatten()
+        .find(|attribute| attribute.key.local_name().as_ref() == b"instr")?
+        .normalized_value(OOXML_XML_VERSION)
+        .ok()?;
+    let field_name = instruction.split_whitespace().next()?;
+    if field_name.eq_ignore_ascii_case("page") {
+        Some(SimpleFieldKind::PageNumber)
+    } else if field_name.eq_ignore_ascii_case("numpages") {
+        Some(SimpleFieldKind::TotalPages)
+    } else {
+        None
+    }
+}
+
+fn scan_bidi_paragraphs(xml: &str) -> Vec<bool> {
+    let mut reader = quick_xml::Reader::from_str(xml);
+    let mut paragraphs: Vec<bool> = Vec::new();
+    let mut paragraph_depth: usize = 0;
+    let mut is_bidi: bool = false;
+    loop {
+        match reader.read_event() {
+            Ok(quick_xml::events::Event::Start(ref element)) => match element.local_name().as_ref()
+            {
+                b"p" => {
+                    paragraph_depth += 1;
+                    if paragraph_depth == 1 {
+                        is_bidi = false;
+                    }
+                }
+                b"bidi" if paragraph_depth == 1 => is_bidi = true,
+                _ => {}
+            },
+            Ok(quick_xml::events::Event::Empty(ref element))
+                if paragraph_depth == 1 && element.local_name().as_ref() == b"bidi" =>
+            {
+                is_bidi = true;
+            }
+            Ok(quick_xml::events::Event::End(ref element))
+                if element.local_name().as_ref() == b"p" && paragraph_depth > 0 =>
+            {
+                if paragraph_depth == 1 {
+                    paragraphs.push(is_bidi);
+                }
+                paragraph_depth -= 1;
+            }
+            Ok(quick_xml::events::Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    paragraphs
+}
+
+fn build_part_image_map<R: Read + Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    part_path: &str,
+    warnings: &mut Vec<ConvertWarning>,
+) -> ImageMap {
+    let Some((directory, filename)) = part_path.rsplit_once('/') else {
+        return ImageMap::new();
+    };
+    let relationships_path = format!("{directory}/_rels/{filename}.rels");
+    let Some(relationships_xml) = read_zip_text(archive, &relationships_path) else {
+        return ImageMap::new();
+    };
+    let mut relationships: Vec<(String, String)> = Vec::new();
+    let mut reader = quick_xml::Reader::from_str(&relationships_xml);
+    loop {
+        match reader.read_event() {
+            Ok(quick_xml::events::Event::Start(ref element))
+            | Ok(quick_xml::events::Event::Empty(ref element))
+                if element.local_name().as_ref() == b"Relationship" =>
+            {
+                let mut id: Option<String> = None;
+                let mut target: Option<String> = None;
+                let mut is_image: bool = false;
+                for attribute in element.attributes().flatten() {
+                    let Ok(value) = attribute.normalized_value(OOXML_XML_VERSION) else {
+                        continue;
+                    };
+                    match attribute.key.local_name().as_ref() {
+                        b"Id" => id = Some(value.to_string()),
+                        b"Target" => target = Some(value.to_string()),
+                        b"Type" => is_image = value.ends_with("/image"),
+                        _ => {}
+                    }
+                }
+                if is_image && let (Some(id), Some(target)) = (id, target) {
+                    relationships.push((id, resolve_part_target(directory, &target)));
+                }
+            }
+            Ok(quick_xml::events::Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+
+    relationships
+        .into_iter()
+        .filter_map(|(id, path)| {
+            let mut bytes: Vec<u8> = Vec::new();
+            archive.by_name(&path).ok()?.read_to_end(&mut bytes).ok()?;
+            let image = match image::load_from_memory(&bytes) {
+                Ok(image) => image,
+                Err(_) if bytes.starts_with(b"\x89PNG\r\n\x1a\n") => {
+                    return Some((
+                        id.clone(),
+                        super::image_assets::normalize_png_preview(&bytes, &id, warnings),
+                    ));
+                }
+                Err(_) => return None,
+            };
+            let mut png = Cursor::new(Vec::new());
+            image.write_to(&mut png, image::ImageFormat::Png).ok()?;
+            Some((
+                id,
+                super::DocxImageAsset {
+                    data: png.into_inner(),
+                    format: crate::ir::ImageFormat::Png,
+                },
+            ))
+        })
+        .collect()
+}
+
+fn resolve_part_target(directory: &str, target: &str) -> String {
+    let mut parts: Vec<&str> = if target.starts_with('/') {
+        Vec::new()
+    } else {
+        directory
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .collect()
+    };
+    for part in target.trim_start_matches('/').split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            _ => parts.push(part),
+        }
+    }
+    parts.join("/")
+}
+
+/// The per-section values scanned out of `document.xml` directly.
+///
+/// Both are things docx-rs's `SectionProperty` does not carry in the form the
+/// IR needs: the column layout it reports without the separator, and the page
+/// numbering it reports without `w:fmt`.
+#[derive(Debug, Clone, Default)]
+pub(super) struct SectionOverrides {
+    pub(super) column_layout: Option<ColumnLayout>,
+    pub(super) page_numbering: Option<PageNumbering>,
+    pub(super) page_borders: Option<crate::ir::PageBorders>,
+    pub(super) line_numbering: Option<crate::ir::LineNumbering>,
+    pub(super) vertical_alignment: Option<crate::ir::PageVerticalAlignment>,
+}
+
+pub(super) fn build_flow_page_from_section(
+    section_prop: &docx_rs::SectionProperty,
+    elements: Vec<TaggedElement>,
+    numberings: &NumberingMap,
+    header_footer: SectionHeaderFooterInputs<'_>,
+    overrides: SectionOverrides,
+    styles: HeaderFooterStyleContext<'_>,
+    warnings: &mut Vec<ConvertWarning>,
+) -> (FlowPage, LinkedFirstStories) {
+    let (size, margins) = extract_page_setup(section_prop);
+    let doc_default_style: Option<&ResolvedStyle> = styles.style_map.get(DOC_DEFAULT_STYLE_ID);
+    let mut content = group_into_lists(elements, numberings);
+    resolve_body_floating_table_positions(&mut content, &size, &margins);
+    resolve_body_text_frame_positions(&mut content, &size, &margins);
+
+    for block in &content {
+        if let Block::Chart(chart) = block {
+            let title = chart.title.as_deref().unwrap_or("untitled").to_string();
+            warnings.push(ConvertWarning::FallbackUsed {
+                format: "DOCX".to_string(),
+                from: format!("chart ({title})"),
+                to: "data table".to_string(),
+            });
+        }
+    }
+
+    if matches!(
+        section_prop.section_type,
+        Some(docx_rs::SectionType::NextColumn)
+    ) {
+        warnings.push(ConvertWarning::FallbackUsed {
+            format: "DOCX".to_string(),
+            from: "next-column section break".to_string(),
+            to: "page-level section split".to_string(),
+        });
+    }
+
+    // A `first` variant is honoured now, so only the `even` ones still collapse
+    // onto the default. A first variant without `w:titlePg` is not a variant at
+    // all — Word ignores it — so it does not warn either (issue #846).
+    if section_prop.even_header_reference.is_some()
+        || section_prop.even_footer_reference.is_some()
+        || section_prop.even_header.is_some()
+        || section_prop.even_footer.is_some()
+    {
+        warnings.push(ConvertWarning::FallbackUsed {
+            format: "DOCX".to_string(),
+            from: "even-page header/footer".to_string(),
+            to: "the section's default header/footer".to_string(),
+        });
+    }
+
+    let mut header = extract_docx_header(
+        section_prop,
+        header_footer.assets,
+        styles,
+        header_footer.inherited_header,
+    );
+    if let Some(header) = &mut header {
+        header.distance_from_edge = Some(twips_to_pt(section_prop.page_margin.header));
+        apply_doc_default_text_style(header, doc_default_style);
+        resolve_hf_overlay_page_positions(header, &size, &margins, false);
+    }
+    let mut footer = extract_docx_footer(
+        section_prop,
+        header_footer.assets,
+        styles,
+        header_footer.inherited_footer,
+    );
+    if let Some(footer) = &mut footer {
+        footer.distance_from_edge = Some(twips_to_pt(section_prop.page_margin.footer));
+        apply_doc_default_text_style(footer, doc_default_style);
+        resolve_hf_overlay_page_positions(footer, &size, &margins, true);
+    }
+    // The first-page stories take the same edge distance and default style the
+    // whole-section ones do; only which story is chosen differs (issue #846).
+    let mut linked_first_header = extract_docx_first_header(
+        section_prop,
+        header_footer.assets,
+        styles,
+        header_footer.inherited_first.header.as_ref(),
+    );
+    if let Some(first_header) = &mut linked_first_header {
+        first_header.distance_from_edge = Some(twips_to_pt(section_prop.page_margin.header));
+        apply_doc_default_text_style(first_header, doc_default_style);
+        resolve_hf_overlay_page_positions(first_header, &size, &margins, false);
+    }
+    let mut linked_first_footer = extract_docx_first_footer(
+        section_prop,
+        header_footer.assets,
+        styles,
+        header_footer.inherited_first.footer.as_ref(),
+    );
+    if let Some(first_footer) = &mut linked_first_footer {
+        first_footer.distance_from_edge = Some(twips_to_pt(section_prop.page_margin.footer));
+        apply_doc_default_text_style(first_footer, doc_default_style);
+        resolve_hf_overlay_page_positions(first_footer, &size, &margins, true);
+    }
+    // `w:titlePg` shows those stories on the section's first page. Where none
+    // is linked, that page is blank: Word's references print no header or
+    // footer there, not the default one (issue #2224).
+    let first_header: Option<HeaderFooter> = section_prop
+        .title_pg
+        .then(|| linked_first_header.clone().unwrap_or_default());
+    let first_footer: Option<HeaderFooter> = section_prop
+        .title_pg
+        .then(|| linked_first_footer.clone().unwrap_or_default());
+
+    let flow_page = FlowPage {
+        size,
+        margins,
+        content,
+        header,
+        footer,
+        first_header,
+        first_footer,
+        page_numbering: overrides.page_numbering,
+        page_borders: overrides.page_borders,
+        line_numbering: overrides.line_numbering,
+        vertical_alignment: overrides.vertical_alignment,
+        columns: overrides
+            .column_layout
+            .or_else(|| extract_column_layout_from_section_property(section_prop)),
+        line_grid_pitch: extract_line_grid_pitch(section_prop),
+        line_grid_snaps_lines: line_grid_snaps_lines(section_prop),
+    };
+    (
+        flow_page,
+        LinkedFirstStories {
+            header: linked_first_header,
+            footer: linked_first_footer,
+        },
+    )
+}
+
+/// Resolve floating table and picture anchors against the section that
+/// defines the story. A linked later section must reuse these page-space
+/// coordinates even when its body margins differ.
+fn resolve_hf_overlay_page_positions(
+    header_footer: &mut HeaderFooter,
+    page_size: &PageSize,
+    margins: &Margins,
+    is_footer: bool,
+) {
+    let distance_from_edge: f64 = header_footer.distance_from_edge.unwrap_or(0.0);
+    for element in &mut header_footer.shapes {
+        let is_table: bool = match element.content {
+            HeaderFooterShapeContent::Table(_) => true,
+            HeaderFooterShapeContent::Picture(_) => false,
+            HeaderFooterShapeContent::Shape(_) => continue,
+        };
+
+        let frame: &mut HeaderFooterFrame = &mut element.frame;
+        let (horizontal_origin, horizontal_available): (f64, f64) = match frame.horizontal_anchor {
+            FrameAnchor::Page => (0.0, page_size.width),
+            FrameAnchor::Margin | FrameAnchor::Text => (
+                margins.left,
+                (page_size.width - margins.left - margins.right).max(0.0),
+            ),
+        };
+        frame.x = Some(
+            horizontal_origin
+                + frame.x.unwrap_or_else(|| {
+                    hf_aligned_offset(
+                        frame.horizontal_align,
+                        horizontal_available,
+                        frame.width.or(Some(element.width)),
+                    )
+                }),
+        );
+        frame.horizontal_anchor = FrameAnchor::Page;
+        frame.horizontal_align = None;
+
+        let (vertical_origin, vertical_available): (f64, f64) = match frame.vertical_anchor {
+            FrameAnchor::Page => (0.0, page_size.height),
+            FrameAnchor::Margin | FrameAnchor::Text => (
+                margins.top,
+                (page_size.height - margins.top - margins.bottom).max(0.0),
+            ),
+        };
+        let requested_vertical_position: f64 = frame
+            .y
+            .map(|offset| vertical_origin + offset)
+            .or_else(|| {
+                frame.vertical_align.map(|alignment| {
+                    vertical_origin
+                        + hf_aligned_offset(
+                            Some(alignment),
+                            vertical_available,
+                            frame.height.or(Some(element.height)),
+                        )
+                })
+            })
+            .unwrap_or(match frame.vertical_anchor {
+                FrameAnchor::Page => 0.0,
+                FrameAnchor::Margin | FrameAnchor::Text if is_footer => {
+                    page_size.height - distance_from_edge - element.height
+                }
+                FrameAnchor::Margin | FrameAnchor::Text => distance_from_edge,
+            });
+        // Word clamps a header table placed above the page to the physical
+        // page top, while footer positioning may legitimately extend below it.
+        // A picture keeps the offset its anchor states.
+        let vertical_position: f64 = if is_footer || !is_table {
+            requested_vertical_position
+        } else {
+            requested_vertical_position.max(0.0)
+        };
+        if requested_vertical_position != vertical_position {
+            tracing::debug!(
+                requested_page_y_pt = requested_vertical_position,
+                resolved_page_y_pt = vertical_position,
+                "clamped header table to the page top"
+            );
+        }
+        frame.y = Some(vertical_position);
+        frame.vertical_anchor = FrameAnchor::Page;
+        frame.vertical_align = None;
+    }
+}
+
+fn hf_aligned_offset(align: Option<FrameAlign>, available: f64, extent: Option<f64>) -> f64 {
+    let extent: f64 = extent.unwrap_or(0.0);
+    match align {
+        Some(FrameAlign::Center) => (available - extent) / 2.0,
+        Some(FrameAlign::End) => available - extent,
+        _ => 0.0,
+    }
+}
+
+/// The section's document-grid line pitch in points (`<w:docGrid
+/// w:linePitch>`, in twips). docx-rs keeps the fields private, so read them
+/// through the type's serde representation.
+fn extract_line_grid_pitch(section_prop: &docx_rs::SectionProperty) -> Option<f64> {
+    let grid = section_prop.doc_grid.as_ref()?;
+    let value = serde_json::to_value(grid).ok()?;
+    let pitch_twips = value.get("linePitch")?.as_f64()?;
+    (pitch_twips > 0.0).then(|| twips_to_pt(pitch_twips as i32))
+}
+
+/// Whether the section's grid snaps body lines to that pitch.
+///
+/// `w:type` decides, and its default value — what an omitted attribute means —
+/// is `default`, which is ECMA-376's name for *no* grid. Word writes a bare
+/// `<w:docGrid w:linePitch="360"/>` into ordinary Korean documents and then
+/// lays them out with no grid at all: every Korean fixture in the business
+/// corpus carries that element, and none of their line advances is a multiple
+/// of 18pt (issue #518).
+fn line_grid_snaps_lines(section_prop: &docx_rs::SectionProperty) -> bool {
+    let Some(grid) = section_prop.doc_grid.as_ref() else {
+        return false;
+    };
+    let Ok(value) = serde_json::to_value(grid) else {
+        return false;
+    };
+    matches!(
+        value.get("gridType").and_then(serde_json::Value::as_str),
+        Some("lines" | "linesAndChars" | "snapToChars")
+    )
+}
+
+fn convert_docx_header(
+    header: &docx_rs::Header,
+    images: &ImageMap,
+    simple_fields: &[Vec<SimpleFieldMarker>],
+    anchors: &[HfAnchorBox],
+    styles: HeaderFooterStyleContext<'_>,
+) -> Option<HeaderFooter> {
+    let mut conversion_context = DocxConversionContext::for_header_footer_story(
+        "",
+        None,
+        styles.style_map.contains_key(DOC_DEFAULT_STYLE_ID),
+        styles.paragraph_property_defaults_are_declared,
+        styles.theme_fonts.clone(),
+        None,
+    );
+    let hyperlinks: HashMap<String, String> = HashMap::new();
+    convert_docx_header_with_context(
+        header,
+        images,
+        StoryParagraphMetadata {
+            bidi_paragraphs: &[],
+            simple_fields,
+            horizontal_rules: &[],
+        },
+        anchors,
+        styles,
+        &mut conversion_context,
+        &hyperlinks,
+    )
+}
+
+fn convert_docx_header_with_context(
+    header: &docx_rs::Header,
+    images: &ImageMap,
+    paragraph_metadata: StoryParagraphMetadata<'_>,
+    anchors: &[HfAnchorBox],
+    styles: HeaderFooterStyleContext<'_>,
+    conversion_context: &mut DocxConversionContext,
+    hyperlinks: &HashMap<String, String>,
+) -> Option<HeaderFooter> {
+    let shapes = hf_anchored_shapes(anchors);
+    let mut shapes: Vec<HeaderFooterShape> = shapes;
+    let mut anchors = anchors.iter();
+    let mut story_children: Vec<StoryChild<'_>> = Vec::new();
+    for child in &header.children {
+        match child {
+            docx_rs::HeaderChild::Paragraph(paragraph) => {
+                story_children.push(StoryChild::Paragraph(paragraph))
+            }
+            docx_rs::HeaderChild::Table(table) => story_children.push(StoryChild::Table(table)),
+            docx_rs::HeaderChild::StructuredDataTag(sdt) => {
+                append_story_sdt_children(sdt, &mut story_children)
+            }
+        }
+    }
+    let mut source_to_rendered_paragraphs: Vec<usize> = Vec::new();
+    let mut paragraphs: Vec<HeaderFooterParagraph> = Vec::new();
+    let mut index: usize = 0;
+    let mut follows_flow_table: bool = false;
+    for child in story_children {
+        let paragraph = match child {
+            StoryChild::Table(table) => {
+                follows_flow_table |= !table_is_positioned(table);
+                shapes.push(convert_hf_table(
+                    table,
+                    images,
+                    hyperlinks,
+                    styles.style_map,
+                    conversion_context,
+                ));
+                continue;
+            }
+            StoryChild::Paragraph(paragraph) => paragraph,
+        };
+        source_to_rendered_paragraphs.push(paragraphs.len());
+        let mut converted: HeaderFooterParagraph = convert_hf_paragraph(
+            paragraph,
+            images,
+            false,
+            paragraph_metadata
+                .simple_fields
+                .get(index)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+            styles,
+            &conversion_context.picture_crops,
+            &mut shapes,
+        );
+        attach_story_horizontal_rule(
+            &mut converted,
+            paragraph_metadata
+                .horizontal_rules
+                .get(index)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+            follows_flow_table,
+        );
+        paragraphs.push(converted);
+        paragraphs.extend(hf_anchored_text_box_paragraphs(
+            paragraph,
+            &mut anchors,
+            styles,
+        ));
+        index += 1;
+    }
+    remap_hf_shape_paragraph_indices(&mut shapes, &source_to_rendered_paragraphs);
+    // A story that draws only a decorative banner has no paragraph worth
+    // keeping but is still not empty (issue #961).
+    if paragraphs.is_empty() && shapes.is_empty() {
+        return None;
+    }
+    Some(HeaderFooter {
+        paragraphs,
+        distance_from_edge: None,
+        sheet_print_scale: None,
+        shapes,
+    })
+}
+
+fn convert_docx_footer(
+    footer: &docx_rs::Footer,
+    images: &ImageMap,
+    bidi_paragraphs: &[bool],
+    simple_fields: &[Vec<SimpleFieldMarker>],
+    anchors: &[HfAnchorBox],
+    styles: HeaderFooterStyleContext<'_>,
+) -> Option<HeaderFooter> {
+    let mut conversion_context = DocxConversionContext::for_header_footer_story(
+        "",
+        None,
+        styles.style_map.contains_key(DOC_DEFAULT_STYLE_ID),
+        styles.paragraph_property_defaults_are_declared,
+        styles.theme_fonts.clone(),
+        None,
+    );
+    let hyperlinks: HashMap<String, String> = HashMap::new();
+    convert_docx_footer_with_context(
+        footer,
+        images,
+        StoryParagraphMetadata {
+            bidi_paragraphs,
+            simple_fields,
+            horizontal_rules: &[],
+        },
+        anchors,
+        styles,
+        &mut conversion_context,
+        &hyperlinks,
+    )
+}
+
+/// What the part scans read for each of a story's own paragraphs, indexed as
+/// the story converts them.
+struct StoryParagraphMetadata<'a> {
+    bidi_paragraphs: &'a [bool],
+    simple_fields: &'a [Vec<SimpleFieldMarker>],
+    /// The horizontal rules each paragraph draws (issue #2251).
+    horizontal_rules: &'a [Vec<HorizontalRule>],
+}
+
+fn convert_docx_footer_with_context(
+    footer: &docx_rs::Footer,
+    images: &ImageMap,
+    paragraph_metadata: StoryParagraphMetadata<'_>,
+    anchors: &[HfAnchorBox],
+    styles: HeaderFooterStyleContext<'_>,
+    conversion_context: &mut DocxConversionContext,
+    hyperlinks: &HashMap<String, String>,
+) -> Option<HeaderFooter> {
+    let shapes = hf_anchored_shapes(anchors);
+    let mut shapes: Vec<HeaderFooterShape> = shapes;
+    let mut anchors = anchors.iter();
+    let mut story_children: Vec<StoryChild<'_>> = Vec::new();
+    for child in &footer.children {
+        match child {
+            docx_rs::FooterChild::Paragraph(paragraph) => {
+                story_children.push(StoryChild::Paragraph(paragraph))
+            }
+            docx_rs::FooterChild::Table(table) => story_children.push(StoryChild::Table(table)),
+            docx_rs::FooterChild::StructuredDataTag(sdt) => {
+                append_story_sdt_children(sdt, &mut story_children)
+            }
+        }
+    }
+    let mut source_to_rendered_paragraphs: Vec<usize> = Vec::new();
+    let mut paragraphs: Vec<HeaderFooterParagraph> = Vec::new();
+    let mut index: usize = 0;
+    let mut follows_flow_table: bool = false;
+    for child in story_children {
+        let paragraph = match child {
+            StoryChild::Table(table) => {
+                follows_flow_table |= !table_is_positioned(table);
+                shapes.push(convert_hf_table(
+                    table,
+                    images,
+                    hyperlinks,
+                    styles.style_map,
+                    conversion_context,
+                ));
+                continue;
+            }
+            StoryChild::Paragraph(paragraph) => paragraph,
+        };
+        source_to_rendered_paragraphs.push(paragraphs.len());
+        let mut converted: HeaderFooterParagraph = convert_hf_paragraph(
+            paragraph,
+            images,
+            paragraph_metadata
+                .bidi_paragraphs
+                .get(index)
+                .copied()
+                .unwrap_or(false),
+            paragraph_metadata
+                .simple_fields
+                .get(index)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+            styles,
+            &conversion_context.picture_crops,
+            &mut shapes,
+        );
+        attach_story_horizontal_rule(
+            &mut converted,
+            paragraph_metadata
+                .horizontal_rules
+                .get(index)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+            follows_flow_table,
+        );
+        paragraphs.push(converted);
+        paragraphs.extend(hf_anchored_text_box_paragraphs(
+            paragraph,
+            &mut anchors,
+            styles,
+        ));
+        index += 1;
+    }
+    remap_hf_shape_paragraph_indices(&mut shapes, &source_to_rendered_paragraphs);
+    // A story that draws only a decorative banner has no paragraph worth
+    // keeping but is still not empty (issue #961).
+    if paragraphs.is_empty() && shapes.is_empty() {
+        return None;
+    }
+    Some(HeaderFooter {
+        paragraphs,
+        distance_from_edge: None,
+        sheet_print_scale: None,
+        shapes,
+    })
+}
+
+/// Give a header or footer paragraph whose only content is one horizontal
+/// rule that rule, which is drawn on the paragraph's line as a body
+/// paragraph's is (issue #2251).
+///
+/// TODO(#2411): a paragraph after a table in the story's flow is drawn at the
+/// top of the story, over the table's rows, so its rule would cross the
+/// table's text. Such a paragraph keeps its blank line until it is drawn
+/// below the table.
+fn attach_story_horizontal_rule(
+    paragraph: &mut HeaderFooterParagraph,
+    horizontal_rules: &[HorizontalRule],
+    follows_flow_table: bool,
+) {
+    let [rule] = horizontal_rules else {
+        if !horizontal_rules.is_empty() {
+            tracing::debug!(
+                rules = horizontal_rules.len(),
+                "story paragraph holds several horizontal rules; drawing none"
+            );
+        }
+        return;
+    };
+    if !paragraph.elements.is_empty() {
+        tracing::debug!("horizontal rule shares its story paragraph with content; drawing none");
+    } else if follows_flow_table {
+        tracing::debug!("horizontal rule follows a table in the story's flow; drawing none");
+    } else {
+        paragraph.style.horizontal_rule = Some(Box::new(*rule));
+    }
+}
+
+/// The horizontal rules each of a header or footer story's own paragraphs
+/// draws, one entry per paragraph in the order the story converts them
+/// (issue #2251).
+///
+/// docx-rs drops a rule's `v:rect`, and the body's run scan reads only a
+/// `w:body`. A story's own paragraphs are its top-level ones, a content
+/// control's included. A table's cell paragraphs convert with their table,
+/// and a text box's or an `mc:Fallback` copy's not as story paragraphs, so
+/// none of them takes an entry. A rule is a `v:rect` directly inside the
+/// `w:pict` of one of the paragraph's runs; a deleted run draws none.
+fn scan_story_horizontal_rules(xml: &str) -> Vec<Vec<HorizontalRule>> {
+    let mut reader = quick_xml::Reader::from_str(xml);
+    let mut paragraphs: Vec<Vec<HorizontalRule>> = Vec::new();
+    // Open elements whose paragraphs or runs are not the story's own.
+    let mut excluded_depth: usize = 0;
+    let mut paragraph_depth: usize = 0;
+    let mut depth: usize = 0;
+    // The depth of the open `w:pict` of a story paragraph's run.
+    let mut pict_depth: Option<usize> = None;
+    let excludes = |name: &[u8]| {
+        matches!(
+            name,
+            b"tbl" | b"txbxContent" | b"Fallback" | b"del" | b"moveFrom"
+        )
+    };
+    loop {
+        let (element, is_empty) = match reader.read_event() {
+            Ok(quick_xml::events::Event::Start(element)) => (element, false),
+            Ok(quick_xml::events::Event::Empty(element)) => (element, true),
+            Ok(quick_xml::events::Event::End(element)) => {
+                let name = element.local_name();
+                if pict_depth == Some(depth) {
+                    pict_depth = None;
+                }
+                depth = depth.saturating_sub(1);
+                paragraph_depth -= usize::from(name.as_ref() == b"p" && paragraph_depth > 0);
+                excluded_depth -= usize::from(excludes(name.as_ref()) && excluded_depth > 0);
+                continue;
+            }
+            Ok(quick_xml::events::Event::Eof) | Err(_) => break,
+            _ => continue,
+        };
+        let name = element.local_name();
+        let is_own: bool = excluded_depth == 0;
+        match name.as_ref() {
+            b"p" if is_own && paragraph_depth == 0 => paragraphs.push(Vec::new()),
+            b"pict" if is_own && paragraph_depth == 1 && !is_empty => {
+                pict_depth = Some(depth + 1);
+            }
+            b"rect" if is_own && pict_depth == Some(depth) => {
+                if let (Some(rule), Some(rules)) =
+                    (horizontal_rule(&reader, &element), paragraphs.last_mut())
+                {
+                    rules.push(rule);
+                }
+            }
+            _ => {}
+        }
+        if !is_empty {
+            depth += 1;
+            paragraph_depth += usize::from(name.as_ref() == b"p");
+            excluded_depth += usize::from(excludes(name.as_ref()));
+        }
+    }
+    paragraphs
+}
+
+fn convert_hf_table(
+    source_table: &docx_rs::Table,
+    images: &ImageMap,
+    hyperlinks: &HashMap<String, String>,
+    style_map: &StyleMap,
+    conversion_context: &mut DocxConversionContext,
+) -> HeaderFooterShape {
+    let table = convert_table(
+        source_table,
+        images,
+        hyperlinks,
+        style_map,
+        conversion_context,
+        0,
+    );
+    let width_pt: f64 = table.column_widths.iter().sum();
+    let height_pt: Option<f64> = table.rows.iter().try_fold(0.0, |height, row| {
+        row.height
+            .or(row.minimum_height)
+            .map(|row_height| height + row_height)
+    });
+    let frame: HeaderFooterFrame = hf_table_frame(source_table, &table, width_pt, height_pt);
+    let flows_in_story: bool = !table_is_positioned(source_table);
+    tracing::debug!(
+        table_width_pt = width_pt,
+        has_declared_height = height_pt.is_some(),
+        flows_in_story,
+        "parsed DOCX header/footer table"
+    );
+    HeaderFooterShape {
+        content: HeaderFooterShapeContent::Table(table),
+        frame,
+        anchor_paragraph_index: None,
+        width: width_pt,
+        height: height_pt.unwrap_or_default(),
+        behind_text: true,
+        flows_in_story,
+    }
+}
+
+/// Whether a `w:tblpPr` positions the table outside its story's text flow.
+/// Word ignores an empty one, as [`floating_table_frame`] does.
+fn table_is_positioned(source_table: &docx_rs::Table) -> bool {
+    serde_json::to_value(&source_table.property)
+        .ok()
+        .and_then(|properties| {
+            properties
+                .get("position")
+                .and_then(serde_json::Value::as_object)
+                .map(|position| !position.is_empty())
+        })
+        .unwrap_or(false)
+}
+
+/// The `w:tblpPr` frame of a body table, or `None` for a flow table.
+/// `vertical_from_text_twips` are the frame's `w:topFromText` and
+/// `w:bottomFromText`, which docx-rs does not read, from the story scan.
+pub(super) fn floating_table_frame(
+    source_table: &docx_rs::Table,
+    table: &Table,
+    vertical_from_text_twips: (Option<f64>, Option<f64>),
+) -> Option<FloatingTableFrame> {
+    let properties: serde_json::Value = serde_json::to_value(&source_table.property).ok()?;
+    let position: &serde_json::Map<String, serde_json::Value> =
+        properties.get("position")?.as_object()?;
+    // Word ignores an empty tblpPr. Only a declared positioning attribute
+    // makes this a floating table rather than an ordinary flow table.
+    if position.is_empty() {
+        return None;
+    }
+    let position_string =
+        |key: &str| -> Option<&str> { position.get(key).and_then(serde_json::Value::as_str) };
+    let position_twips = |key: &str| -> Option<f64> {
+        position
+            .get(key)
+            .and_then(serde_json::Value::as_f64)
+            .map(|twips| twips_to_pt(twips as i32))
+    };
+    let from_text_pt =
+        |twips: Option<f64>| -> f64 { twips.map_or(0.0, |twips| twips / 20.0).max(0.0) };
+    let horizontal_align = position_string("positionXAlignment")
+        .and_then(frame_align)
+        .or(match table.alignment {
+            Some(crate::ir::Alignment::Center) => Some(FrameAlign::Center),
+            Some(crate::ir::Alignment::Right) => Some(FrameAlign::End),
+            _ => None,
+        });
+
+    Some(FloatingTableFrame {
+        x: position_twips("positionX"),
+        y: position_twips("positionY"),
+        // Word's interoperability defaults differ from the schema defaults.
+        horizontal_anchor: position_string("horizontalAnchor")
+            .map(|value| frame_anchor(Some(value)))
+            .unwrap_or(FrameAnchor::Text),
+        vertical_anchor: position_string("verticalAnchor")
+            .map(|value| frame_anchor(Some(value)))
+            .unwrap_or(FrameAnchor::Margin),
+        horizontal_align,
+        vertical_align: position_string("positionYAlignment").and_then(frame_align),
+        left_from_text: position_twips("leftFromText").unwrap_or(0.0).max(0.0),
+        right_from_text: position_twips("rightFromText").unwrap_or(0.0).max(0.0),
+        top_from_text: from_text_pt(vertical_from_text_twips.0),
+        bottom_from_text: from_text_pt(vertical_from_text_twips.1),
+        anchored_to_text: position_string("verticalAnchor") == Some("text"),
+    })
+}
+
+/// The frame of a body paragraph whose `w:framePr` hangs it `w:y` below its
+/// own place in the flow (`w:vAnchor="text"`), with a stated width and height
+/// and text allowed beside it. Word lifts such a paragraph out of the flow;
+/// docxide-pdf's Word-probed `paragraph_offset_frame` draws the same line, and
+/// keeps the other text-anchored frames in the flow (issue #2231). The caller
+/// fills in the content.
+///
+/// FIXME(unprobed height rule): `w:hRule` other than `exact` is taken as a
+/// least height, as `atLeast` states; no Word reference probes a frame that
+/// omits the rule.
+pub(super) fn body_text_frame(frame: &docx_rs::FrameProperty) -> Option<TextFrame> {
+    let y: i32 = frame.y.filter(|&y| y != 0)?;
+    let width: u32 = frame.w.filter(|&width| width > 0)?;
+    let height: u32 = frame.h.filter(|&height| height > 0)?;
+    let hangs_below_text: bool = frame.v_anchor.as_deref() == Some("text")
+        && frame.y_align.is_none()
+        && !matches!(frame.wrap.as_deref(), Some("none" | "notBeside"));
+    hangs_below_text.then(|| TextFrame {
+        vertical_anchor: FrameAnchor::Text,
+        y: twips_to_pt(y),
+        height: twips_to_pt(height as i32),
+        exact_height: frame.h_rule.as_deref() == Some("exact"),
+        ..frame_box(frame, width)
+    })
+}
+
+/// The box of a `w:framePr` frame at the top margin, `w:w` wide and as tall
+/// as the paragraphs the caller fills in, for a group of empty paragraphs
+/// whose frame Word lifts out of the flow. Word 2013 and later keep that box
+/// though the paragraphs take no flow lines: its exports of docxide-pdf's
+/// `empty-margin-frame-15-*` cases start the full-width table on the frame's
+/// page one line lower per framed paragraph, where the compatibility-mode-14
+/// exports leave the table at the top margin (issue #2231). A frame that
+/// states no `w:vAnchor` is margin-anchored, as docxide-pdf's Word probe
+/// found.
+///
+/// FIXME(unprobed frame offsets): only frames at the top margin itself, with
+/// no `w:y` and no `w:yAlign`, have a Word reference.
+pub(super) fn top_margin_frame_box(frame: &docx_rs::FrameProperty) -> Option<TextFrame> {
+    let width: u32 = frame.w.filter(|&width| width > 0)?;
+    let at_top_margin: bool = matches!(frame.v_anchor.as_deref(), None | Some("margin"))
+        && frame.y.is_none_or(|y| y == 0)
+        && frame.y_align.is_none();
+    at_top_margin.then(|| frame_box(frame, width))
+}
+
+/// The frame of a body paragraph group, or table, that Word draws at a fixed
+/// place on its page and keeps body text off the sides of: `w:wrap`
+/// `notBeside` or `none`, `w:y` below the top of the page (`w:vAnchor`
+/// `page`) or the top margin (`margin`, or no `w:vAnchor`, as docxide-pdf's
+/// Word probe found). docxide-pdf's `lifted_frame` lifts the same frames, and
+/// Word's export of its scraped `massachusetts_community_sanitation` draws
+/// the letterhead in four of them and starts the letter below them (issue
+/// #2231). A frame without `w:w` is as wide as its content. The caller fills
+/// in the content.
+///
+/// TODO(vertically aligned fixed frames): a frame placed by `w:yAlign`, or
+/// one without `w:w` placed by `w:xAlign`, needs its content's size to find
+/// its place, and stays in the flow.
+pub(super) fn fixed_text_frame(frame: &docx_rs::FrameProperty) -> Option<TextFrame> {
+    let vertical_anchor: FrameAnchor = match frame.v_anchor.as_deref() {
+        Some("page") => FrameAnchor::Page,
+        None | Some("margin") => FrameAnchor::Margin,
+        _ => return None,
+    };
+    let width: u32 = frame.w.unwrap_or(0);
+    let placed: bool = matches!(frame.wrap.as_deref(), Some("none" | "notBeside"))
+        && frame.y_align.is_none()
+        && (width > 0 || frame.x_align.is_none());
+    placed.then(|| TextFrame {
+        vertical_anchor,
+        y: frame.y.map(twips_to_pt).unwrap_or(0.0),
+        height: frame.h.map_or(0.0, |height| twips_to_pt(height as i32)),
+        exact_height: frame.h_rule.as_deref() == Some("exact"),
+        text_below: true,
+        ..frame_box(frame, width)
+    })
+}
+
+/// A frame `width_twips` wide at its horizontal place, its top at the top
+/// margin and no taller than its content.
+fn frame_box(frame: &docx_rs::FrameProperty, width_twips: u32) -> TextFrame {
+    TextFrame {
+        content: Vec::new(),
+        x: frame.x.map(twips_to_pt).unwrap_or(0.0),
+        horizontal_anchor: frame_anchor(frame.h_anchor.as_deref()),
+        // `w:xAlign` replaces `w:x`. `inside` and `outside` mirror on facing
+        // pages, which a frame's section does not tell apart here.
+        horizontal_align: frame.x_align.as_deref().and_then(|align| match align {
+            "inside" => Some(FrameAlign::Start),
+            "outside" => Some(FrameAlign::End),
+            align => frame_align(align),
+        }),
+        vertical_anchor: FrameAnchor::Margin,
+        y: 0.0,
+        width: twips_to_pt(width_twips as i32),
+        height: 0.0,
+        exact_height: false,
+        horizontal_space: frame.h_space.map(twips_to_pt).unwrap_or(0.0).max(0.0),
+        vertical_space: frame.v_space.map(twips_to_pt).unwrap_or(0.0).max(0.0),
+        text_below: false,
+    }
+}
+
+/// Measure each body text frame's `x` from the text area's left edge, where
+/// the renderer's `#place` starts. A text-anchored frame's `y` stays an
+/// offset from its anchor, whose place in the flow is known only to layout;
+/// a page-anchored one's is measured from the text area's top too, and it
+/// becomes margin-anchored.
+///
+/// An empty frame's box at the top margin that lies wholly beside the text
+/// area is dropped: no body text or table can meet it, and Word's export of
+/// docxide-pdf's `empty-margin-frame-off-page` leaves the table after one at
+/// the top margin.
+///
+/// TODO(text frames in multi-column sections): a frame's `#place` starts at
+/// its column's left edge, which is the text area's only in the first column.
+fn resolve_body_text_frame_positions(
+    blocks: &mut Vec<Block>,
+    page_size: &PageSize,
+    margins: &Margins,
+) {
+    let text_width: f64 = (page_size.width - margins.left - margins.right).max(0.0);
+    for block in blocks.iter_mut() {
+        let Block::TextFrame(frame) = block else {
+            continue;
+        };
+        let (origin, available): (f64, f64) = match frame.horizontal_anchor {
+            FrameAnchor::Page => (0.0, page_size.width),
+            FrameAnchor::Margin | FrameAnchor::Text => (
+                margins.left,
+                (page_size.width - margins.left - margins.right).max(0.0),
+            ),
+        };
+        let offset: f64 = match frame.horizontal_align {
+            Some(align) => hf_aligned_offset(Some(align), available, Some(frame.width)),
+            None => frame.x,
+        };
+        frame.x = origin + offset - margins.left;
+        frame.horizontal_anchor = FrameAnchor::Text;
+        frame.horizontal_align = None;
+        if frame.vertical_anchor == FrameAnchor::Page {
+            frame.y -= margins.top;
+            frame.vertical_anchor = FrameAnchor::Margin;
+        }
+    }
+    blocks.retain(|block| {
+        !matches!(block, Block::TextFrame(frame) if frame.vertical_anchor == FrameAnchor::Margin
+            && !frame.text_below
+            && (frame.x - frame.horizontal_space >= text_width
+                || frame.x + frame.width + frame.horizontal_space <= 0.0))
+    });
+}
+
+/// Measure each body floating table's offsets from the text area's top left,
+/// where the renderer's `#place` starts. A text-anchored table's `y` stays an
+/// offset from the top edge of its anchor paragraph, whose place in the flow
+/// is known only to layout (issue #2236).
+///
+/// FIXME(unprobed vertical alignment on a text anchor): no Word reference
+/// aligns a text-anchored table with `w:tblpYSpec`, and none of docxide-pdf's
+/// 90 documents with a text-anchored `w:tblpPr` table does. Such a table is
+/// aligned in the text area, as a margin-anchored one is.
+fn resolve_body_floating_table_positions(
+    blocks: &mut [Block],
+    page_size: &PageSize,
+    margins: &Margins,
+) {
+    for block in blocks {
+        let Block::FloatingTable(floating_table) = block else {
+            continue;
+        };
+        let frame: &mut FloatingTableFrame = &mut floating_table.frame;
+        let width: f64 = floating_table.table.column_widths.iter().sum();
+        let height: Option<f64> = floating_table
+            .table
+            .rows
+            .iter()
+            .try_fold(0.0, |height, row| {
+                row.height.map(|row_height| height + row_height)
+            });
+
+        let (horizontal_origin, horizontal_available): (f64, f64) = match frame.horizontal_anchor {
+            FrameAnchor::Page => (0.0, page_size.width),
+            FrameAnchor::Margin | FrameAnchor::Text => (
+                margins.left,
+                (page_size.width - margins.left - margins.right).max(0.0),
+            ),
+        };
+        let page_x: f64 = horizontal_origin
+            + frame.x.unwrap_or_else(|| {
+                hf_aligned_offset(frame.horizontal_align, horizontal_available, Some(width))
+            });
+
+        let (vertical_origin, vertical_available): (f64, f64) = match frame.vertical_anchor {
+            FrameAnchor::Page => (0.0, page_size.height),
+            FrameAnchor::Margin | FrameAnchor::Text => (
+                margins.top,
+                (page_size.height - margins.top - margins.bottom).max(0.0),
+            ),
+        };
+        let page_y: f64 = frame
+            .y
+            .map(|offset| vertical_origin + offset)
+            .or_else(|| {
+                frame.vertical_align.map(|alignment| {
+                    vertical_origin + hf_aligned_offset(Some(alignment), vertical_available, height)
+                })
+            })
+            .unwrap_or(vertical_origin);
+
+        // Typst's top-level `place` measures offsets from the text area's
+        // origin. Resolve section anchors here so the renderer receives one
+        // stable coordinate pair, including for over-wide aligned tables.
+        if frame.y.is_none() && frame.vertical_align.is_some() {
+            frame.anchored_to_text = false;
+        }
+        frame.x = Some(page_x - margins.left);
+        frame.y = Some(page_y - margins.top);
+        frame.horizontal_anchor = FrameAnchor::Text;
+        frame.vertical_anchor = FrameAnchor::Text;
+        frame.horizontal_align = None;
+        frame.vertical_align = None;
+    }
+}
+
+fn hf_table_frame(
+    source_table: &docx_rs::Table,
+    table: &crate::ir::Table,
+    width_pt: f64,
+    height_pt: Option<f64>,
+) -> HeaderFooterFrame {
+    let properties: serde_json::Value =
+        serde_json::to_value(&source_table.property).unwrap_or_default();
+    let position: Option<&serde_json::Value> = properties.get("position");
+    let position_str = |key: &str| -> Option<&str> {
+        position
+            .and_then(|position| position.get(key))
+            .and_then(serde_json::Value::as_str)
+    };
+    let position_twips = |key: &str| -> Option<f64> {
+        position
+            .and_then(|position| position.get(key))
+            .and_then(serde_json::Value::as_f64)
+            .map(twips_to_pt)
+    };
+    let horizontal_anchor: FrameAnchor = position_str("horizontalAnchor")
+        .map(|value| frame_anchor(Some(value)))
+        .unwrap_or(FrameAnchor::Margin);
+    let vertical_anchor: FrameAnchor = position_str("verticalAnchor")
+        .map(|value| frame_anchor(Some(value)))
+        .unwrap_or(FrameAnchor::Text);
+    let horizontal_align: Option<FrameAlign> = position_str("positionXAlignment")
+        .and_then(frame_align)
+        .or(match table.alignment {
+            Some(crate::ir::Alignment::Center) => Some(FrameAlign::Center),
+            Some(crate::ir::Alignment::Right) => Some(FrameAlign::End),
+            _ => None,
+        });
+
+    HeaderFooterFrame {
+        x: position_twips("positionX"),
+        y: position_twips("positionY"),
+        width: (width_pt > 0.0).then_some(width_pt),
+        height: height_pt,
+        horizontal_anchor,
+        vertical_anchor,
+        horizontal_align,
+        vertical_align: position_str("positionYAlignment").and_then(frame_align),
+        inset_left: 0.0,
+        inset_top: 0.0,
+        bottom_offset: None,
+        wraps_text: true,
+    }
+}
+
+fn frame_align(value: &str) -> Option<FrameAlign> {
+    match value {
+        "left" | "start" | "top" => Some(FrameAlign::Start),
+        "center" => Some(FrameAlign::Center),
+        "right" | "end" | "bottom" => Some(FrameAlign::End),
+        _ => None,
+    }
+}
+
+enum StoryChild<'a> {
+    Paragraph(&'a docx_rs::Paragraph),
+    Table(&'a docx_rs::Table),
+}
+
+// Crop cursors must see the same drawing order as the raw story scan, even
+// though tables become overlays and paragraphs become a separate IR list.
+fn append_story_sdt_children<'a>(
+    sdt: &'a docx_rs::StructuredDataTag,
+    children: &mut Vec<StoryChild<'a>>,
+) {
+    for child in &sdt.children {
+        match child {
+            docx_rs::StructuredDataTagChild::Paragraph(paragraph) => {
+                children.push(StoryChild::Paragraph(paragraph))
+            }
+            docx_rs::StructuredDataTagChild::Table(table) => {
+                children.push(StoryChild::Table(table))
+            }
+            docx_rs::StructuredDataTagChild::StructuredDataTag(nested) => {
+                append_story_sdt_children(nested, children)
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The `first` variant of a section's header: the section's own, else the one
+/// the previous section links on.
+///
+/// Unlike [`extract_docx_header`] this does not fall back to the other
+/// variants: `w:titlePg` names the first-page story specifically, and standing
+/// the default in for it would draw page one the same as the rest rather than
+/// differently, which is the bug (issue #846). Nor does it ask for
+/// `w:titlePg`, which only decides whether this section shows the story; a
+/// later section links to it either way (issue #2224).
+fn extract_docx_first_header(
+    section_prop: &docx_rs::SectionProperty,
+    assets: &HeaderFooterAssets,
+    styles: HeaderFooterStyleContext<'_>,
+    inherited_first_header: Option<&HeaderFooter>,
+) -> Option<HeaderFooter> {
+    section_prop
+        .first_header_reference
+        .as_ref()
+        .and_then(|reference| assets.headers.get(&reference.id).cloned())
+        .or_else(|| {
+            section_prop
+                .first_header
+                .as_ref()
+                .and_then(|(_relationship_id, header)| {
+                    convert_docx_header(header, &ImageMap::new(), &[], &[], styles)
+                })
+        })
+        .or_else(|| inherited_first_header.cloned())
+}
+
+/// The `first` variant of a section's footer, under the same rule.
+fn extract_docx_first_footer(
+    section_prop: &docx_rs::SectionProperty,
+    assets: &HeaderFooterAssets,
+    styles: HeaderFooterStyleContext<'_>,
+    inherited_first_footer: Option<&HeaderFooter>,
+) -> Option<HeaderFooter> {
+    section_prop
+        .first_footer_reference
+        .as_ref()
+        .and_then(|reference| assets.footers.get(&reference.id).cloned())
+        .or_else(|| {
+            section_prop
+                .first_footer
+                .as_ref()
+                .and_then(|(_relationship_id, footer)| {
+                    convert_docx_footer(footer, &ImageMap::new(), &[], &[], &[], styles)
+                })
+        })
+        .or_else(|| inherited_first_footer.cloned())
+}
+
+/// Extract the default header, linking it to the preceding section when omitted.
+fn extract_docx_header(
+    section_prop: &docx_rs::SectionProperty,
+    assets: &HeaderFooterAssets,
+    styles: HeaderFooterStyleContext<'_>,
+    inherited_header: Option<&HeaderFooter>,
+) -> Option<HeaderFooter> {
+    section_prop
+        .header_reference
+        .as_ref()
+        .and_then(|reference| assets.headers.get(&reference.id).cloned())
+        .or_else(|| {
+            section_prop
+                .header
+                .as_ref()
+                .and_then(|(_relationship_id, header)| {
+                    convert_docx_header(header, &ImageMap::new(), &[], &[], styles)
+                })
+        })
+        .or_else(|| inherited_header.cloned())
+        .or_else(|| {
+            section_prop
+                .first_header_reference
+                .as_ref()
+                .and_then(|reference| assets.headers.get(&reference.id).cloned())
+        })
+        .or_else(|| {
+            section_prop
+                .first_header
+                .as_ref()
+                .and_then(|(_relationship_id, header)| {
+                    convert_docx_header(header, &ImageMap::new(), &[], &[], styles)
+                })
+        })
+        .or_else(|| {
+            section_prop
+                .even_header_reference
+                .as_ref()
+                .and_then(|reference| assets.headers.get(&reference.id).cloned())
+        })
+        .or_else(|| {
+            section_prop
+                .even_header
+                .as_ref()
+                .and_then(|(_relationship_id, header)| {
+                    convert_docx_header(header, &ImageMap::new(), &[], &[], styles)
+                })
+        })
+}
+
+/// Extract the default footer, linking it to the preceding section when omitted.
+fn extract_docx_footer(
+    section_prop: &docx_rs::SectionProperty,
+    assets: &HeaderFooterAssets,
+    styles: HeaderFooterStyleContext<'_>,
+    inherited_footer: Option<&HeaderFooter>,
+) -> Option<HeaderFooter> {
+    section_prop
+        .footer_reference
+        .as_ref()
+        .and_then(|reference| assets.footers.get(&reference.id).cloned())
+        .or_else(|| {
+            section_prop
+                .footer
+                .as_ref()
+                .and_then(|(_relationship_id, footer)| {
+                    convert_docx_footer(footer, &ImageMap::new(), &[], &[], &[], styles)
+                })
+        })
+        .or_else(|| inherited_footer.cloned())
+        .or_else(|| {
+            section_prop
+                .first_footer_reference
+                .as_ref()
+                .and_then(|reference| assets.footers.get(&reference.id).cloned())
+        })
+        .or_else(|| {
+            section_prop
+                .first_footer
+                .as_ref()
+                .and_then(|(_relationship_id, footer)| {
+                    convert_docx_footer(footer, &ImageMap::new(), &[], &[], &[], styles)
+                })
+        })
+        .or_else(|| {
+            section_prop
+                .even_footer_reference
+                .as_ref()
+                .and_then(|reference| assets.footers.get(&reference.id).cloned())
+        })
+        .or_else(|| {
+            section_prop
+                .even_footer
+                .as_ref()
+                .and_then(|(_relationship_id, footer)| {
+                    convert_docx_footer(footer, &ImageMap::new(), &[], &[], &[], styles)
+                })
+        })
+}
+
+/// Resolve a header or footer's runs, and its empty paragraphs' marks, against
+/// `w:docDefaults/w:rPrDefault`.
+///
+/// Header and footer parts are read from the archive before the stylesheet is,
+/// so their runs were left with only the properties they state themselves and
+/// fell through to the renderer's own defaults for everything else — Libertinus
+/// Serif at 11pt where the document says Calibri at 10pt. Word resolves them
+/// through the same run cascade as the body: a run that names a colour and a
+/// size still takes the document's family, and the run holding nothing but a
+/// tab still takes its size (issue #578).
+///
+/// This runs at page-build time rather than at parse time because that is the
+/// first point where the style map exists.
+fn apply_doc_default_text_style(
+    header_footer: &mut HeaderFooter,
+    doc_default_style: Option<&ResolvedStyle>,
+) {
+    let Some(doc_default_style) = doc_default_style else {
+        return;
+    };
+    for paragraph in &mut header_footer.paragraphs {
+        if let Some(mark) = paragraph.style.paragraph_mark_text_style.as_deref_mut() {
+            *mark = merge_text_style(mark, Some(doc_default_style));
+        }
+        for element in &mut paragraph.elements {
+            match element {
+                HFInline::Run(run) => {
+                    run.style = merge_text_style(&run.style, Some(doc_default_style));
+                }
+                HFInline::PageNumber(style) | HFInline::TotalPages(style) => {
+                    *style = merge_text_style(style, Some(doc_default_style));
+                }
+                HFInline::Image(_) | HFInline::PositionedTab(_) => {}
+            }
+        }
+    }
+}
+
+/// Convert a docx-rs Paragraph into a HeaderFooterParagraph.
+/// Detects PAGE/NUMPAGES field codes within runs and emits page counter inlines.
+/// The pictures it anchors against the page or its margins are drawn in the
+/// page overlay, so they go to `overlays` rather than into its lines
+/// (issue #2327).
+fn convert_hf_paragraph(
+    paragraph: &docx_rs::Paragraph,
+    images: &ImageMap,
+    is_bidi: bool,
+    simple_fields: &[SimpleFieldMarker],
+    styles: HeaderFooterStyleContext<'_>,
+    picture_crops: &PictureCropContext,
+    overlays: &mut Vec<HeaderFooterShape>,
+) -> HeaderFooterParagraph {
+    // A header paragraph resolves `w:pStyle` exactly as a body paragraph
+    // does. It used to resolve none, so everything a style supplied — Word's
+    // built-in Header style is centred, ruled off with a `w:pBdr`, declares
+    // the running-head stops and sets 9pt — was dropped, and only `w:spacing
+    // w:after` was patched back in through a lookup of its own (issue #1822).
+    let resolved_style: Option<&ResolvedStyle> = get_paragraph_style_id(&paragraph.property)
+        .and_then(|style_id| styles.style_map.get(style_id))
+        .or_else(|| styles.style_map.get(DOC_DEFAULT_STYLE_ID));
+    let explicit_style = extract_paragraph_style(&paragraph.property);
+    let explicit_tab_overrides = extract_tab_stop_overrides(&paragraph.property.tabs);
+    let mut style = merge_paragraph_style(
+        &explicit_style,
+        explicit_tab_overrides.as_deref(),
+        resolved_style,
+    );
+    style.space_after = Some(style.space_after.unwrap_or_else(|| {
+        word_compatible_paragraph_space_after_pt(styles.paragraph_property_defaults_are_declared)
+    }));
+    if is_bidi || paragraph.property.bidi == Some(true) {
+        style.direction = Some(TextDirection::Rtl);
+    }
+    let mut elements: Vec<HFInline> = Vec::new();
+    let overlays_before: usize = overlays.len();
+
+    let mut processed_runs: usize = 0;
+    let mut cached_runs_to_skip: usize = append_simple_fields(
+        &mut elements,
+        simple_fields,
+        processed_runs,
+        &TextStyle::default(),
+    );
+    // One field state for the whole paragraph: a w:fldChar field spans runs.
+    let mut field_state = HeaderFieldState::default();
+    for child in flatten_tracked_changes(&paragraph.children) {
+        match child {
+            ParagraphItem::Run(run) => {
+                if cached_runs_to_skip > 0 {
+                    cached_runs_to_skip -= 1;
+                    continue;
+                }
+                let run_style = resolve_run_style(
+                    &run.run_property,
+                    false,
+                    resolved_style,
+                    styles.style_map,
+                    styles.theme_fonts,
+                );
+                extract_hf_run_elements(&run.children, &run_style, &mut elements, &mut field_state);
+                for run_child in &run.children {
+                    if let docx_rs::RunChild::Drawing(drawing) = run_child {
+                        let metadata = picture_crops.next_drawing(true);
+                        // A hidden picture is not drawn (issue #2299).
+                        if metadata.hidden {
+                            continue;
+                        }
+                        let Some(block) = extract_drawing_image(
+                            drawing,
+                            images,
+                            &WrapContext::empty(),
+                            None,
+                            metadata.crop,
+                        ) else {
+                            continue;
+                        };
+                        match block {
+                            Block::Image(image) => elements.push(HFInline::Image(image)),
+                            Block::FloatingImage(image) => {
+                                match metadata.anchor.as_ref().and_then(|anchor| {
+                                    Some((hf_picture_frame(&image.image, anchor)?, anchor))
+                                }) {
+                                    Some((frame, anchor)) => {
+                                        overlays.push(hf_picture_overlay(
+                                            image.image,
+                                            frame,
+                                            anchor,
+                                        ));
+                                    }
+                                    // TODO(#2414): a picture placed against its
+                                    // paragraph or line is still laid out in the
+                                    // story's lines.
+                                    None => elements.push(HFInline::Image(image.image)),
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                processed_runs += 1;
+                cached_runs_to_skip +=
+                    append_simple_fields(&mut elements, simple_fields, processed_runs, &run_style);
+            }
+            ParagraphItem::PageNum => elements.push(HFInline::PageNumber(TextStyle::default())),
+            ParagraphItem::NumPages => elements.push(HFInline::TotalPages(TextStyle::default())),
+            // A header rarely carries a hyperlink, and when it does the URL
+            // map lives on the body relationships rather than this part's.
+            ParagraphItem::Hyperlink(_) => {}
+        }
+    }
+
+    // A field the paragraph never closed. Per-run state used to make this
+    // unreachable — the next run started clean — so leaving it unflushed would
+    // silently drop text that malformed input previously rendered.
+    if field_state.in_field {
+        match field_state.inline.take() {
+            Some(inline) => elements.push(inline),
+            None => elements.extend(field_state.cached_result.drain(..).map(HFInline::Run)),
+        }
+    }
+
+    // Word gives an empty paragraph a line of its own, sized from the
+    // paragraph mark, and the header's height counts it (issue #2056). The
+    // mark resolves through the run cascade, as a body paragraph's does
+    // (issue #1700).
+    if elements.is_empty() {
+        style.paragraph_mark_text_style = Some(Box::new(resolve_run_style(
+            &paragraph.property.run_property,
+            false,
+            resolved_style,
+            styles.style_map,
+            styles.theme_fonts,
+        )));
+        // TODO(#2062): Word gives every empty story paragraph that line; only
+        // one that anchors a drawing is drawn as one so far.
+        style.holds_anchored_drawing = overlays.len() > overlays_before;
+    }
+
+    HeaderFooterParagraph {
+        border: style.border.as_deref().cloned(),
+        border_space: style.border_space.as_deref().copied(),
+        style,
+        elements,
+        sheet_section_is_rich: false,
+        frame: extract_hf_frame(&paragraph.property),
+    }
+}
+
+/// Where a story picture sits when both of its axes are placed against the
+/// page, its margins or (horizontally) the story's one column, none of which
+/// moves with the story's text. Word draws such a picture at its anchor and
+/// lays the story's lines out without it (issue #2327). `None` for a picture
+/// placed against its paragraph or line.
+fn hf_picture_frame(image: &ImageData, anchor: &AnchorPlacement) -> Option<HeaderFooterFrame> {
+    let placed = |axis: &AnchorAxisPlacement| -> Option<(FrameAnchor, Option<f64>)> {
+        let reference: FrameAnchor = axis.reference?;
+        let offset: Option<f64> = axis.align.is_none().then(|| axis.offset_pt.unwrap_or(0.0));
+        Some((reference, offset))
+    };
+    let (horizontal_anchor, x) = placed(&anchor.horizontal)?;
+    let (vertical_anchor, y) = placed(&anchor.vertical)?;
+    if vertical_anchor == FrameAnchor::Text {
+        return None;
+    }
+    Some(HeaderFooterFrame {
+        x,
+        y,
+        width: Some(image.width?),
+        height: Some(image.height?),
+        horizontal_anchor,
+        vertical_anchor,
+        horizontal_align: anchor.horizontal.align,
+        vertical_align: anchor.vertical.align,
+        inset_left: 0.0,
+        inset_top: 0.0,
+        bottom_offset: None,
+        wraps_text: true,
+    })
+}
+
+/// The page overlay that draws a story picture at `frame`.
+fn hf_picture_overlay(
+    image: ImageData,
+    frame: HeaderFooterFrame,
+    anchor: &AnchorPlacement,
+) -> HeaderFooterShape {
+    let wrap_mode: WrapMode = anchor.wrap_mode();
+    HeaderFooterShape {
+        width: frame.width.unwrap_or_default(),
+        height: frame.height.unwrap_or_default(),
+        content: HeaderFooterShapeContent::Picture(HeaderFooterPicture {
+            image,
+            wrap_mode,
+            wrap_distance: anchor.distance,
+        }),
+        frame,
+        anchor_paragraph_index: None,
+        behind_text: wrap_mode == WrapMode::Behind,
+        flows_in_story: false,
+    }
+}
+
+fn extract_hf_frame(property: &docx_rs::ParagraphProperty) -> Option<HeaderFooterFrame> {
+    let frame = property.frame_property.as_ref()?;
+    Some(HeaderFooterFrame {
+        x: frame.x.map(twips_to_pt),
+        y: frame.y.map(twips_to_pt),
+        width: frame.w.map(|value| twips_to_pt(value as i32)),
+        height: frame.h.map(|value| twips_to_pt(value as i32)),
+        horizontal_anchor: frame_anchor(frame.h_anchor.as_deref()),
+        vertical_anchor: frame_anchor(frame.v_anchor.as_deref()),
+        horizontal_align: None,
+        vertical_align: None,
+        inset_left: 0.0,
+        inset_top: 0.0,
+        bottom_offset: None,
+        // A `w:framePr` frame states no wrapping mode of its own.
+        wraps_text: true,
+    })
+}
+
+/// EMU per point (914400 EMU/inch / 72 pt/inch).
+const EMU_PER_POINT: f64 = 12700.0;
+
+/// `<a:bodyPr>`'s default left and right inset, 91440 EMU (ECMA-376 §20.1.2.2.5).
+const DEFAULT_TEXT_INSET_PT: f64 = 7.2;
+
+/// `<a:bodyPr>`'s default top and bottom inset, 45720 EMU.
+const DEFAULT_VERTICAL_INSET_PT: f64 = 3.6;
+
+/// One `<wp:anchor>` in a header or footer part: where its shape sits and how
+/// big it is.
+///
+/// A header/footer story's anchored shapes never reach docx-rs' `Header`/
+/// `Footer` model with their positioning intact, so the `wp:anchor` attributes
+/// are scanned from the part directly and zipped with the drawings in document
+/// order (issue #847).
+#[derive(Debug, Clone, Default)]
+struct HfAnchorBox {
+    width_pt: Option<f64>,
+    height_pt: Option<f64>,
+    horizontal: HfAnchorAxis,
+    vertical: HfAnchorAxis,
+    /// `<wps:bodyPr>` left and right insets in points. The #1219 / PR #1407
+    /// footer states `lIns="254000"` — 20pt — so the text box's own padding is
+    /// not optional detail here. The renderer keeps Writer's separate 0.15pt
+    /// page-left text-origin seat out of this value so it cannot narrow the
+    /// parsed text column (issue #1487).
+    left_inset_pt: f64,
+    right_inset_pt: f64,
+    top_inset_pt: f64,
+    bottom_inset_pt: f64,
+    /// `<wp:anchor behindDoc="1">` — the shape sits under the page's content.
+    behind_doc: bool,
+    /// Top-level header/footer paragraph containing this drawing.
+    story_paragraph_index: Option<usize>,
+    /// The geometry and fill the anchor's `<wps:wsp>` declares, when it has
+    /// any worth drawing (issue #961).
+    shape: Option<crate::ir::Shape>,
+    /// `<a:bodyPr anchor="b">` — the text sits at the box's bottom edge.
+    seats_text_at_bottom: bool,
+    /// `<a:bodyPr wrap="none">` — the paragraph stays on one line and hangs
+    /// out of the text column rather than breaking (issue #967).
+    wraps_text: bool,
+    /// `<wp:docPr hidden="1">` — Word draws neither the shape nor its text
+    /// (issue #2299).
+    hidden: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct HfAnchorAxis {
+    relative_from: Option<String>,
+    align: Option<crate::ir::FrameAlign>,
+    offset_pt: Option<f64>,
+}
+
+impl HfAnchorBox {
+    /// The text-box frame this anchor describes, or `None` when its position
+    /// is relative to something this text path does not model.
+    fn to_frame(&self) -> Option<HeaderFooterFrame> {
+        self.is_page_anchored()
+            .then(|| self.to_frame_at(FrameAnchor::Page, true))
+    }
+
+    fn is_page_anchored(&self) -> bool {
+        self.horizontal.relative_from.as_deref() == Some("page")
+            && self.vertical.relative_from.as_deref() == Some("page")
+    }
+
+    fn is_column_paragraph_anchored(&self) -> bool {
+        self.horizontal.relative_from.as_deref() == Some("column")
+            && self.vertical.relative_from.as_deref() == Some("paragraph")
+    }
+
+    /// The frame of the drawing box itself.
+    ///
+    /// [`Self::to_frame`] describes the *text column*, which the box's own
+    /// padding narrows and shifts. A shape is drawn against the box, so it
+    /// takes the untouched extent (issue #961).
+    fn to_shape_frame(&self) -> Option<HeaderFooterFrame> {
+        if self.is_page_anchored() {
+            Some(self.to_frame_at(FrameAnchor::Page, false))
+        } else if self.is_column_paragraph_anchored() {
+            Some(self.to_frame_at(FrameAnchor::Text, false))
+        } else {
+            None
+        }
+    }
+
+    fn to_frame_at(
+        &self,
+        reference_anchor: FrameAnchor,
+        includes_text_insets: bool,
+    ) -> HeaderFooterFrame {
+        HeaderFooterFrame {
+            // A text box uses the inset-adjusted column; a shape uses its
+            // untouched extent as the drawing box.
+            x: self.horizontal.offset_pt,
+            y: self.vertical.offset_pt,
+            width: self.width_pt.map(|width| {
+                if includes_text_insets {
+                    (width - self.left_inset_pt - self.right_inset_pt).max(0.0)
+                } else {
+                    width
+                }
+            }),
+            height: self.height_pt,
+            horizontal_anchor: reference_anchor,
+            vertical_anchor: reference_anchor,
+            horizontal_align: self.horizontal.align,
+            vertical_align: self.vertical.align,
+            inset_left: if includes_text_insets {
+                self.left_inset_pt
+            } else {
+                0.0
+            },
+            inset_top: if includes_text_insets {
+                self.top_inset_pt
+            } else {
+                0.0
+            },
+            // Only a box pinned to the bottom of its reference frame can
+            // resolve this without knowing where the box itself landed.
+            bottom_offset: (includes_text_insets
+                && self.seats_text_at_bottom
+                && self.vertical.align == Some(crate::ir::FrameAlign::End))
+            .then_some(self.bottom_inset_pt),
+            wraps_text: self.wraps_text,
+        }
+    }
+}
+
+/// The anchored shapes a header or footer story draws.
+///
+/// A shape that carries no text still carries a fill, and a decorative banner
+/// is nothing else: the invoice of #841 draws its two green wedges this way,
+/// as one `a:custGeom` under an `a:gradFill` (issue #961).
+fn hf_anchored_shapes(anchors: &[HfAnchorBox]) -> Vec<crate::ir::HeaderFooterShape> {
+    anchors
+        .iter()
+        .filter(|anchor| !anchor.hidden)
+        .filter_map(|anchor| {
+            let shape = anchor.shape.clone()?;
+            let frame = anchor.to_shape_frame()?;
+            let anchor_paragraph_index: Option<usize> = if frame.horizontal_anchor
+                != FrameAnchor::Page
+                || frame.vertical_anchor != FrameAnchor::Page
+            {
+                Some(anchor.story_paragraph_index?)
+            } else {
+                None
+            };
+            Some(crate::ir::HeaderFooterShape {
+                content: HeaderFooterShapeContent::Shape(shape),
+                width: anchor.width_pt?,
+                height: anchor.height_pt?,
+                frame,
+                anchor_paragraph_index,
+                behind_text: anchor.behind_doc,
+                flows_in_story: false,
+            })
+        })
+        .collect()
+}
+
+fn remap_hf_shape_paragraph_indices(
+    shapes: &mut [HeaderFooterShape],
+    source_to_rendered_paragraphs: &[usize],
+) {
+    for shape in shapes {
+        shape.anchor_paragraph_index = remap_hf_shape_paragraph_index(
+            shape.anchor_paragraph_index,
+            source_to_rendered_paragraphs,
+        );
+    }
+}
+
+fn remap_hf_shape_paragraph_index(
+    source_index: Option<usize>,
+    source_to_rendered_paragraphs: &[usize],
+) -> Option<usize> {
+    source_index.and_then(|index| source_to_rendered_paragraphs.get(index).copied())
+}
+
+/// The framed paragraphs a paragraph's anchored text-box drawings contribute
+/// to a header or footer story.
+///
+/// A `<wps:wsp>` in a header or footer produced nothing at all — neither its
+/// fill nor the text in its `w:txbxContent` — because the story path reads
+/// only inline runs and images. Its content is laid out as its own paragraphs,
+/// pinned to the page by the `wp:anchor` beside it (issue #847).
+fn hf_anchored_text_box_paragraphs(
+    paragraph: &docx_rs::Paragraph,
+    anchors: &mut std::slice::Iter<'_, HfAnchorBox>,
+    styles: HeaderFooterStyleContext<'_>,
+) -> Vec<HeaderFooterParagraph> {
+    let mut framed: Vec<HeaderFooterParagraph> = Vec::new();
+    for child in &paragraph.children {
+        let docx_rs::ParagraphChild::Run(run) = child else {
+            continue;
+        };
+        for run_child in &run.children {
+            let docx_rs::RunChild::Drawing(drawing) = run_child else {
+                continue;
+            };
+            // Every anchored drawing consumes one scanned anchor, so an image
+            // beside a shape does not shift the shape onto the wrong box.
+            let anchor: Option<&HfAnchorBox> = anchors.next().filter(|anchor| !anchor.hidden);
+            let Some(docx_rs::DrawingData::TextBox(text_box)) = &drawing.data else {
+                continue;
+            };
+            let Some(frame) = anchor.and_then(HfAnchorBox::to_frame) else {
+                continue;
+            };
+            for text_box_child in &text_box.children {
+                let docx_rs::TextBoxContentChild::Paragraph(inner) = text_box_child else {
+                    continue;
+                };
+                // No picture resolves without an image map, so none is
+                // anchored here.
+                let mut converted = convert_hf_paragraph(
+                    inner,
+                    &ImageMap::new(),
+                    false,
+                    &[],
+                    styles,
+                    &PictureCropContext::default(),
+                    &mut Vec::new(),
+                );
+                if !hf_paragraph_carries_text(&converted) {
+                    continue;
+                }
+                converted.frame = Some(frame.clone());
+                framed.push(converted);
+            }
+        }
+    }
+    framed
+}
+
+/// Whether a converted story paragraph carries any text at all, so an empty
+/// `w:txbxContent` line does not place a blank frame on the page.
+fn hf_paragraph_carries_text(paragraph: &HeaderFooterParagraph) -> bool {
+    paragraph.elements.iter().any(|element| match element {
+        crate::ir::HFInline::Run(run) => !run.text.trim().is_empty(),
+        _ => true,
+    })
+}
+
+/// A shape with nothing stated yet: a plain rectangle with no fill, which the
+/// geometry and fill handlers then fill in.
+fn default_anchor_shape() -> crate::ir::Shape {
+    crate::ir::Shape {
+        kind: crate::ir::ShapeKind::Rectangle,
+        fill: None,
+        gradient_fill: None,
+        pattern_fill: None,
+        stroke: None,
+        rotation_deg: None,
+        opacity: None,
+        stroke_opacity: None,
+        shadow: None,
+        top_bevel: None,
+    }
+}
+
+/// Read a DOCX shape's `<a:gradFill>` stops and angle, resolving each scheme
+/// colour against the document theme. Shared by story anchors and WPG shapes.
+///
+/// The reader is positioned just after the start tag and is consumed through
+/// the matching end tag either way, so a gradient this cannot express still
+/// leaves the caller's scan in step. `None` when fewer than two stops resolve
+/// — one stop is not a gradient, and zero is not a fill.
+pub(in crate::parser) fn parse_docx_shape_gradient(
+    reader: &mut quick_xml::Reader<&[u8]>,
+    theme_colors: &HashMap<String, Color>,
+) -> Option<crate::ir::GradientFill> {
+    use quick_xml::events::Event;
+
+    let mut stops: Vec<crate::ir::GradientStop> = Vec::new();
+    let mut angle: f64 = 0.0;
+    let mut pending_position: Option<f64> = None;
+    loop {
+        let event = reader.read_event();
+        let is_empty: bool = matches!(event, Ok(Event::Empty(_)));
+        let element = match &event {
+            Ok(Event::Start(element) | Event::Empty(element)) => element,
+            Ok(Event::End(element)) if element.local_name().as_ref() == b"gradFill" => break,
+            Ok(Event::Eof) | Err(_) => break,
+            _ => continue,
+        };
+        match element.local_name().as_ref() {
+            // `a:gs@pos` is in thousandths of a percent.
+            b"gs" => pending_position = attribute_f64(element, b"pos").map(|pos| pos / 100_000.0),
+            b"srgbClr" | b"schemeClr" | b"sysClr" => {
+                // `<a:schemeClr val="accent3"><a:lumMod/><a:lumOff/></a:schemeClr>`
+                // is how the invoice states both of its stops, so the nested
+                // transforms are the colour, not decoration on it.
+                let no_aliases: HashMap<String, String> = HashMap::new();
+                let scheme = crate::parser::drawingml::SchemeColors {
+                    colors: theme_colors,
+                    aliases: &no_aliases,
+                };
+                let parsed = if is_empty {
+                    crate::parser::drawingml::parse_color_from_empty(element, &scheme)
+                } else {
+                    crate::parser::drawingml::parse_color_from_start(reader, element, &scheme)
+                };
+                if let (Some(position), Some(color)) = (pending_position, parsed.color) {
+                    stops.push(crate::ir::GradientStop { position, color });
+                    pending_position = None;
+                }
+            }
+            // `a:lin@ang` is in 60000ths of a degree, clockwise from the
+            // positive x axis — the convention `GradientFill::angle` uses.
+            b"lin" => {
+                if let Some(raw) = attribute_f64(element, b"ang") {
+                    angle = (raw / 60_000.0).rem_euclid(360.0);
+                }
+            }
+            _ => {}
+        }
+    }
+    (stops.len() >= 2).then_some(crate::ir::GradientFill { stops, angle })
+}
+
+fn attribute_f64(element: &quick_xml::events::BytesStart<'_>, name: &[u8]) -> Option<f64> {
+    element
+        .attributes()
+        .flatten()
+        .find(|attribute| attribute.key.local_name().as_ref() == name)
+        .and_then(|attribute| {
+            std::str::from_utf8(attribute.value.as_ref())
+                .ok()?
+                .trim()
+                .parse::<f64>()
+                .ok()
+        })
+}
+
+fn attribute_text(element: &quick_xml::events::BytesStart<'_>, name: &[u8]) -> Option<String> {
+    element
+        .attributes()
+        .flatten()
+        .find(|attribute| attribute.key.local_name().as_ref() == name)
+        .and_then(|attribute| {
+            std::str::from_utf8(attribute.value.as_ref())
+                .ok()
+                .map(str::to_owned)
+        })
+}
+
+/// Read a `<wps:bodyPr>`'s padding, bottom-seating and wrap mode onto the
+/// anchor being scanned.
+fn read_body_insets(element: &quick_xml::events::BytesStart<'_>, anchor: Option<&mut HfAnchorBox>) {
+    let Some(anchor) = anchor else {
+        return;
+    };
+    let inset = |name: &[u8]| -> Option<f64> {
+        element
+            .attributes()
+            .flatten()
+            .find(|attribute| attribute.key.local_name().as_ref() == name)
+            .and_then(|attribute| {
+                std::str::from_utf8(attribute.value.as_ref())
+                    .ok()?
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+            })
+            .map(|emu| emu / EMU_PER_POINT)
+    };
+    // ECMA-376's defaults when the attribute is absent.
+    anchor.left_inset_pt = inset(b"lIns").unwrap_or(DEFAULT_TEXT_INSET_PT);
+    anchor.right_inset_pt = inset(b"rIns").unwrap_or(DEFAULT_TEXT_INSET_PT);
+    anchor.top_inset_pt = inset(b"tIns").unwrap_or(DEFAULT_VERTICAL_INSET_PT);
+    anchor.bottom_inset_pt = inset(b"bIns").unwrap_or(DEFAULT_VERTICAL_INSET_PT);
+    anchor.seats_text_at_bottom = element.attributes().flatten().any(|attribute| {
+        attribute.key.local_name().as_ref() == b"anchor" && attribute.value.as_ref() == b"b"
+    });
+    anchor.wraps_text = !element.attributes().flatten().any(|attribute| {
+        attribute.key.local_name().as_ref() == b"wrap" && attribute.value.as_ref() == b"none"
+    });
+}
+
+/// Scan a header or footer part for its `<wp:anchor>` boxes, in document order.
+fn scan_hf_anchors(xml: &str, theme_colors: &HashMap<String, Color>) -> Vec<HfAnchorBox> {
+    use quick_xml::events::Event;
+
+    let mut reader = quick_xml::Reader::from_str(xml);
+    let mut anchors: Vec<HfAnchorBox> = Vec::new();
+    let mut current: Option<HfAnchorBox> = None;
+    // Which of the two `<wp:positionH>`/`<wp:positionV>` subtrees the scan is
+    // inside, so `<wp:align>` and `<wp:posOffset>` land on the right axis.
+    let mut axis: Option<bool> = None; // Some(true) = horizontal
+    let mut next_story_paragraph_index: usize = 0;
+    let mut story_paragraph_index: Option<usize> = None;
+    let mut table_depth: usize = 0;
+    let mut line_depth: usize = 0;
+    // Only the anchor's own `wp:docPr`, which precedes its graphic, decides
+    // whether it is hidden; a drawing nested in its text box has another.
+    let mut reads_doc_pr: bool = false;
+    let empty_color_aliases: HashMap<String, String> = HashMap::new();
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(ref element)) => match element.local_name().as_ref() {
+                b"tbl" => table_depth += 1,
+                b"p" if current.is_none() && table_depth == 0 => {
+                    story_paragraph_index = Some(next_story_paragraph_index);
+                    next_story_paragraph_index += 1;
+                }
+                b"anchor" => {
+                    let behind_doc = element.attributes().flatten().any(|attribute| {
+                        attribute.key.local_name().as_ref() == b"behindDoc"
+                            && matches!(attribute.value.as_ref(), b"1" | b"true")
+                    });
+                    current = Some(HfAnchorBox {
+                        behind_doc,
+                        story_paragraph_index,
+                        // Only `wrap="none"` turns wrapping off, so a box that
+                        // states nothing wraps (issue #967).
+                        wraps_text: true,
+                        ..HfAnchorBox::default()
+                    });
+                    reads_doc_pr = true;
+                }
+                b"docPr" if std::mem::take(&mut reads_doc_pr) => {
+                    if let Some(anchor) = current.as_mut() {
+                        anchor.hidden = doc_pr_states_hidden(element);
+                    }
+                }
+                b"positionH" | b"positionV" => {
+                    let horizontal = element.local_name().as_ref() == b"positionH";
+                    axis = Some(horizontal);
+                    let relative_from: Option<String> = attribute_text(element, b"relativeFrom");
+                    if let Some(anchor) = current.as_mut() {
+                        let target = if horizontal {
+                            &mut anchor.horizontal
+                        } else {
+                            &mut anchor.vertical
+                        };
+                        target.relative_from = relative_from;
+                    }
+                }
+                b"ln" => {
+                    line_depth += 1;
+                    if let Some(anchor) = current.as_mut() {
+                        let width_pt: f64 = attribute_f64(element, b"w")
+                            .map(|width_emu| width_emu / EMU_PER_POINT)
+                            .filter(|width| *width > 0.0)
+                            .unwrap_or(0.75);
+                        let line_shape = anchor.shape.get_or_insert_with(default_anchor_shape);
+                        line_shape.stroke = Some(crate::ir::BorderSide {
+                            width: width_pt,
+                            color: Color::new(0, 0, 0),
+                            style: crate::ir::BorderLineStyle::Solid,
+                            join: crate::ir::LineJoin::Round,
+                            cap: crate::ir::LineCap::Flat,
+                        });
+                    }
+                }
+                b"prstGeom" => {
+                    let preset: Option<String> = attribute_text(element, b"prst");
+                    if matches!(preset.as_deref(), Some("line" | "straightConnector1"))
+                        && let Some(anchor) = current.as_mut()
+                    {
+                        let width: f64 = anchor.width_pt.unwrap_or(0.0);
+                        let height: f64 = anchor.height_pt.unwrap_or(0.0);
+                        anchor.shape.get_or_insert_with(default_anchor_shape).kind =
+                            crate::ir::ShapeKind::Line {
+                                x1: 0.0,
+                                y1: 0.0,
+                                x2: width,
+                                y2: height,
+                                head_end: crate::ir::ArrowHead::None,
+                                tail_end: crate::ir::ArrowHead::None,
+                            };
+                    }
+                }
+                b"noFill" if line_depth > 0 => {
+                    if let Some(anchor) = current.as_mut() {
+                        anchor.shape.get_or_insert_with(default_anchor_shape).stroke = None;
+                    }
+                }
+                b"srgbClr" | b"schemeClr" | b"sysClr" if line_depth > 0 => {
+                    let scheme = crate::parser::drawingml::SchemeColors {
+                        colors: theme_colors,
+                        aliases: &empty_color_aliases,
+                    };
+                    let color = crate::parser::drawingml::parse_color_from_start(
+                        &mut reader,
+                        element,
+                        &scheme,
+                    )
+                    .color;
+                    if let (Some(anchor), Some(color)) = (current.as_mut(), color) {
+                        let shape = anchor.shape.get_or_insert_with(default_anchor_shape);
+                        if let Some(stroke) = shape.stroke.as_mut() {
+                            stroke.color = color;
+                        }
+                    }
+                }
+                b"bodyPr" => read_body_insets(element, current.as_mut()),
+                // The geometry and the fill are separate subtrees of the same
+                // `<wps:spPr>`; either can be absent, and a shape needs both
+                // before it is worth drawing (issue #961).
+                // `<a:xfrm rot>` is in 60000ths of a degree. The footer band
+                // of #841 is the header's wedge at `rot="10800000"` — 180
+                // degrees — so dropping it mirrors the band (issue #961).
+                b"xfrm" => {
+                    let rotation: Option<f64> = attribute_f64(element, b"rot")
+                        .map(|raw| (raw / 60_000.0).rem_euclid(360.0))
+                        .filter(|degrees| *degrees != 0.0);
+                    if let Some(anchor) = current.as_mut()
+                        && rotation.is_some()
+                    {
+                        anchor
+                            .shape
+                            .get_or_insert_with(default_anchor_shape)
+                            .rotation_deg = rotation;
+                    }
+                }
+                b"custGeom" => {
+                    // `<wp:extent>` precedes the graphic, so the box a guide
+                    // formula measures against is already known. Points are
+                    // fine here: only the ratio survives normalization.
+                    let extent = crate::parser::pptx::geometry_guides::ShapeExtent::new(
+                        current
+                            .as_ref()
+                            .and_then(|anchor| anchor.width_pt)
+                            .unwrap_or(0.0),
+                        current
+                            .as_ref()
+                            .and_then(|anchor| anchor.height_pt)
+                            .unwrap_or(0.0),
+                    );
+                    let subpaths = crate::parser::pptx::custom_geometry::parse_custom_geometry(
+                        &mut reader,
+                        extent,
+                    );
+                    if let Some(anchor) = current.as_mut()
+                        && !subpaths.is_empty()
+                    {
+                        anchor.shape.get_or_insert_with(default_anchor_shape).kind =
+                            crate::ir::ShapeKind::Path { subpaths };
+                    }
+                }
+                b"gradFill" => {
+                    let gradient = parse_docx_shape_gradient(&mut reader, theme_colors);
+                    if let Some(anchor) = current.as_mut()
+                        && gradient.is_some()
+                    {
+                        anchor
+                            .shape
+                            .get_or_insert_with(default_anchor_shape)
+                            .gradient_fill = gradient;
+                    }
+                }
+                b"align" | b"posOffset" => {
+                    let is_align = element.local_name().as_ref() == b"align";
+                    let name = element.name().to_owned();
+                    let Ok(raw) = reader.read_text(quick_xml::name::QName(name.as_ref())) else {
+                        continue;
+                    };
+                    let Ok(text) = raw.decode() else {
+                        continue;
+                    };
+                    let (Some(anchor), Some(horizontal)) = (current.as_mut(), axis) else {
+                        continue;
+                    };
+                    let target = if horizontal {
+                        &mut anchor.horizontal
+                    } else {
+                        &mut anchor.vertical
+                    };
+                    if is_align {
+                        target.align = match text.trim() {
+                            "left" | "top" | "inside" => Some(crate::ir::FrameAlign::Start),
+                            "center" => Some(crate::ir::FrameAlign::Center),
+                            "right" | "bottom" | "outside" => Some(crate::ir::FrameAlign::End),
+                            _ => None,
+                        };
+                    } else if let Ok(emu) = text.trim().parse::<f64>() {
+                        target.offset_pt = Some(emu / EMU_PER_POINT);
+                    }
+                }
+                _ => {}
+            },
+            Ok(Event::Empty(ref element)) if element.local_name().as_ref() == b"bodyPr" => {
+                read_body_insets(element, current.as_mut());
+            }
+            Ok(Event::Empty(ref element))
+                if element.local_name().as_ref() == b"docPr"
+                    && std::mem::take(&mut reads_doc_pr) =>
+            {
+                if let Some(anchor) = current.as_mut() {
+                    anchor.hidden = doc_pr_states_hidden(element);
+                }
+            }
+            Ok(Event::Empty(ref element)) if element.local_name().as_ref() == b"p" => {
+                if current.is_none() && table_depth == 0 {
+                    next_story_paragraph_index += 1;
+                }
+            }
+            Ok(Event::Empty(ref element)) if element.local_name().as_ref() == b"ln" => {
+                if let Some(anchor) = current.as_mut() {
+                    let width_pt: f64 = attribute_f64(element, b"w")
+                        .map(|width_emu| width_emu / EMU_PER_POINT)
+                        .filter(|width| *width > 0.0)
+                        .unwrap_or(0.75);
+                    anchor.shape.get_or_insert_with(default_anchor_shape).stroke =
+                        Some(crate::ir::BorderSide {
+                            width: width_pt,
+                            color: Color::new(0, 0, 0),
+                            style: crate::ir::BorderLineStyle::Solid,
+                            join: crate::ir::LineJoin::Round,
+                            cap: crate::ir::LineCap::Flat,
+                        });
+                }
+            }
+            Ok(Event::Empty(ref element)) if element.local_name().as_ref() == b"noFill" => {
+                if line_depth > 0
+                    && let Some(anchor) = current.as_mut()
+                {
+                    anchor.shape.get_or_insert_with(default_anchor_shape).stroke = None;
+                }
+            }
+            Ok(Event::Empty(ref element))
+                if matches!(
+                    element.local_name().as_ref(),
+                    b"srgbClr" | b"schemeClr" | b"sysClr"
+                ) && line_depth > 0 =>
+            {
+                let scheme = crate::parser::drawingml::SchemeColors {
+                    colors: theme_colors,
+                    aliases: &empty_color_aliases,
+                };
+                let color =
+                    crate::parser::drawingml::parse_color_from_empty(element, &scheme).color;
+                if let (Some(anchor), Some(color)) = (current.as_mut(), color) {
+                    let shape = anchor.shape.get_or_insert_with(default_anchor_shape);
+                    if let Some(stroke) = shape.stroke.as_mut() {
+                        stroke.color = color;
+                    }
+                }
+            }
+            Ok(Event::Empty(ref element)) if element.local_name().as_ref() == b"extent" => {
+                let value = |name: &[u8]| -> Option<f64> {
+                    element
+                        .attributes()
+                        .flatten()
+                        .find(|attribute| attribute.key.local_name().as_ref() == name)
+                        .and_then(|attribute| {
+                            std::str::from_utf8(attribute.value.as_ref())
+                                .ok()?
+                                .trim()
+                                .parse::<f64>()
+                                .ok()
+                        })
+                        .map(|emu| emu / EMU_PER_POINT)
+                };
+                if let Some(anchor) = current.as_mut() {
+                    anchor.width_pt = value(b"cx");
+                    anchor.height_pt = value(b"cy");
+                }
+            }
+            Ok(Event::End(ref element)) if element.local_name().as_ref() == b"anchor" => {
+                if let Some(anchor) = current.take() {
+                    anchors.push(anchor);
+                }
+                axis = None;
+            }
+            Ok(Event::End(ref element)) if element.local_name().as_ref() == b"ln" => {
+                line_depth = line_depth.saturating_sub(1);
+            }
+            Ok(Event::End(ref element)) if element.local_name().as_ref() == b"p" => {
+                if current.is_none() && table_depth == 0 {
+                    story_paragraph_index = None;
+                }
+            }
+            Ok(Event::End(ref element)) if element.local_name().as_ref() == b"tbl" => {
+                table_depth = table_depth.saturating_sub(1);
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    anchors
+}
+
+fn frame_anchor(value: Option<&str>) -> FrameAnchor {
+    match value {
+        Some("page") => FrameAnchor::Page,
+        Some("margin") => FrameAnchor::Margin,
+        _ => FrameAnchor::Text,
+    }
+}
+
+/// `w:fldSimple` keeps its run properties inside the element rather than on the
+/// surrounding run, which docx-rs does not surface here. The adjacent run's
+/// style is the closest available match and is what these headers declare.
+fn append_simple_fields(
+    elements: &mut Vec<HFInline>,
+    simple_fields: &[SimpleFieldMarker],
+    processed_runs: usize,
+    style: &TextStyle,
+) -> usize {
+    simple_fields
+        .iter()
+        .filter(|field| field.preceding_runs == processed_runs)
+        .map(|field| {
+            elements.push(match field.kind {
+                SimpleFieldKind::PageNumber => HFInline::PageNumber(style.clone()),
+                SimpleFieldKind::TotalPages => HFInline::TotalPages(style.clone()),
+            });
+            field.cached_runs
+        })
+        .sum()
+}
+
+/// A `w:fldChar` field in flight.
+///
+/// Word writes one across several `w:r` elements — begin, the instruction,
+/// separate, the cached result, end — so this cannot live inside a single
+/// run's scope. Keeping it per-run meant a split PAGE field never resolved
+/// and its cached number fell out as static text (issue #738).
+#[derive(Default)]
+struct HeaderFieldState {
+    in_field: bool,
+    inline: Option<HFInline>,
+    past_separate: bool,
+    /// The field's cached result, kept in case the instruction turns out to be
+    /// one we do not model. Word shows that text, and so did this code before
+    /// the state spanned runs — back then `in_field` was false by the time the
+    /// result's own run was read, so it fell through as ordinary text.
+    cached_result: Vec<Run>,
+}
+
+/// Extract inline elements from a run's children for header/footer use.
+/// Recognizes text, tabs, and PAGE/NUMPAGES field codes.
+///
+/// `field` carries the enclosing paragraph's field state, so a field split
+/// across runs resolves as one.
+fn extract_hf_run_elements(
+    children: &[docx_rs::RunChild],
+    style: &TextStyle,
+    elements: &mut Vec<HFInline>,
+    field: &mut HeaderFieldState,
+) {
+    let HeaderFieldState {
+        in_field,
+        inline: field_inline,
+        past_separate,
+        cached_result,
+    } = field;
+
+    for child in children {
+        match child {
+            docx_rs::RunChild::FieldChar(field_char) => match field_char.field_char_type {
+                docx_rs::FieldCharType::Begin => {
+                    *in_field = true;
+                    *field_inline = None;
+                    *past_separate = false;
+                    cached_result.clear();
+                }
+                docx_rs::FieldCharType::Separate => {
+                    *past_separate = true;
+                }
+                docx_rs::FieldCharType::End => {
+                    match field_inline.take() {
+                        Some(inline) => elements.push(inline),
+                        // An instruction we do not model: show what Word
+                        // cached, rather than dropping the field's text.
+                        None => elements.extend(cached_result.drain(..).map(HFInline::Run)),
+                    }
+                    cached_result.clear();
+                    *in_field = false;
+                    *past_separate = false;
+                }
+                _ => {}
+            },
+            docx_rs::RunChild::InstrText(instruction) => {
+                if !*in_field {
+                    continue;
+                }
+                *field_inline = match instruction.as_ref() {
+                    docx_rs::InstrText::PAGE(_) => Some(HFInline::PageNumber(style.clone())),
+                    docx_rs::InstrText::NUMPAGES(_) => Some(HFInline::TotalPages(style.clone())),
+                    _ => field_inline.take(),
+                };
+            }
+            docx_rs::RunChild::InstrTextString(value) => {
+                if !*in_field {
+                    continue;
+                }
+                let field_name = value.split_whitespace().next().unwrap_or_default();
+                if field_name.eq_ignore_ascii_case("page") {
+                    *field_inline = Some(HFInline::PageNumber(style.clone()));
+                } else if field_name.eq_ignore_ascii_case("numpages") {
+                    *field_inline = Some(HFInline::TotalPages(style.clone()));
+                }
+            }
+            docx_rs::RunChild::Text(text) => {
+                if *in_field && *past_separate {
+                    if !text.text.is_empty() {
+                        cached_result.push(Run {
+                            text: text.text.clone(),
+                            style: style.clone(),
+                            href: None,
+                            footnote: None,
+                            inline_box: None,
+                        });
+                    }
+                    continue;
+                }
+                if !*in_field && !text.text.is_empty() {
+                    elements.push(HFInline::Run(Run {
+                        text: text.text.clone(),
+                        style: style.clone(),
+                        href: None,
+                        footnote: None,
+                        inline_box: None,
+                    }));
+                }
+            }
+            docx_rs::RunChild::Tab(_) if !*in_field => {
+                elements.push(HFInline::Run(Run {
+                    text: "\t".to_string(),
+                    style: style.clone(),
+                    href: None,
+                    footnote: None,
+                    inline_box: None,
+                }));
+            }
+            docx_rs::RunChild::PTab(tab) if !*in_field => {
+                let alignment = match tab.alignment {
+                    docx_rs::PositionalTabAlignmentType::Center => PositionedTabAlignment::Center,
+                    docx_rs::PositionalTabAlignmentType::Right => PositionedTabAlignment::Right,
+                    docx_rs::PositionalTabAlignmentType::Left => PositionedTabAlignment::Left,
+                };
+                let relative_to = match tab.relative_to {
+                    docx_rs::PositionalTabRelativeTo::Indent => PositionedTabRelativeTo::Indent,
+                    docx_rs::PositionalTabRelativeTo::Margin => PositionedTabRelativeTo::Margin,
+                };
+                let leader = match tab.leader {
+                    docx_rs::TabLeaderType::Dot => TabLeader::Dot,
+                    docx_rs::TabLeaderType::Hyphen => TabLeader::Hyphen,
+                    docx_rs::TabLeaderType::Underscore => TabLeader::Underscore,
+                    _ => TabLeader::None,
+                };
+                elements.push(HFInline::PositionedTab(PositionedTab {
+                    alignment,
+                    relative_to,
+                    leader,
+                }));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Extract page size and margins from DOCX section properties.
+fn extract_page_setup(section_prop: &docx_rs::SectionProperty) -> (PageSize, Margins) {
+    let size = extract_page_size(&section_prop.page_size);
+    let margins = extract_margins(&section_prop.page_margin);
+    (size, margins)
+}
+
+/// Extract page size from docx-rs PageSize (which has private fields).
+/// Uses serde serialization to access the private `w`, `h`, and `orient` fields.
+/// Values in DOCX are in twips (1/20 of a point).
+/// When orient is "landscape" and width < height, dimensions are swapped to ensure
+/// landscape pages have width > height.
+pub(super) fn extract_page_size(page_size: &docx_rs::PageSize) -> PageSize {
+    if let Ok(json) = serde_json::to_value(page_size) {
+        let width_twips = json
+            .get("w")
+            .and_then(|value| value.as_f64())
+            .unwrap_or(0.0);
+        let height_twips = json
+            .get("h")
+            .and_then(|value| value.as_f64())
+            .unwrap_or(0.0);
+        let orientation = json.get("orient").and_then(|value| value.as_str());
+        if width_twips > 0.0 && height_twips > 0.0 {
+            let mut width = twips_to_pt(width_twips);
+            let mut height = twips_to_pt(height_twips);
+            if orientation == Some("landscape") && width < height {
+                std::mem::swap(&mut width, &mut height);
+            }
+            return PageSize { width, height };
+        }
+    }
+    PageSize::default()
+}
+
+/// Extract margins from docx-rs PageMargin.
+/// PageMargin fields are public i32 values in twips.
+fn extract_margins(page_margin: &docx_rs::PageMargin) -> Margins {
+    Margins {
+        top: twips_to_pt(page_margin.top),
+        bottom: twips_to_pt(page_margin.bottom),
+        left: twips_to_pt(page_margin.left),
+        right: twips_to_pt(page_margin.right),
+    }
+}
+
+#[cfg(test)]
+mod anchor_tests {
+    use super::*;
+
+    /// The footer part of `003_FAKTURA.docx` (issue #841), trimmed to the
+    /// attributes that position its `Sensitivity: Internal` shape.
+    const FOOTER_ANCHOR: &str = r#"<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+      xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+      xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">
+      <w:p><w:r><w:drawing><wp:anchor distT="0" distB="0" distL="0" distR="0">
+        <wp:simplePos x="635" y="635"/>
+        <wp:positionH relativeFrom="page"><wp:align>left</wp:align></wp:positionH>
+        <wp:positionV relativeFrom="page"><wp:align>bottom</wp:align></wp:positionV>
+        <wp:extent cx="1089660" cy="351790"/>
+        <wps:wsp><wps:bodyPr lIns="254000" tIns="0" rIns="0" bIns="190500" anchor="b"/></wps:wsp>
+      </wp:anchor></w:drawing></w:r></w:p>
+    </w:ftr>"#;
+
+    /// A header/footer story's anchored shape carries its own position, size
+    /// and padding, none of which reaches docx-rs' `Footer` model — so the
+    /// `wp:anchor` is scanned from the part directly (issue #847).
+    #[test]
+    fn a_header_footer_anchor_is_scanned_from_the_part() {
+        let anchors = scan_hf_anchors(FOOTER_ANCHOR, &HashMap::new());
+        assert_eq!(anchors.len(), 1, "one anchored shape: {anchors:?}");
+        let frame = anchors[0].to_frame().expect("a page-relative frame");
+
+        assert_eq!(frame.horizontal_anchor, FrameAnchor::Page);
+        assert_eq!(frame.vertical_anchor, FrameAnchor::Page);
+        assert_eq!(frame.horizontal_align, Some(crate::ir::FrameAlign::Start));
+        assert_eq!(frame.vertical_align, Some(crate::ir::FrameAlign::End));
+        // 1089660 EMU is 85.8pt, less the 20pt left inset and the zero right
+        // one, so the text column is 65.8pt.
+        assert!(frame.width.is_some_and(|width| (width - 65.8).abs() < 0.01));
+        assert!(
+            (frame.inset_left - 20.0).abs() < 0.01,
+            "lIns=254000 is 20pt"
+        );
+        // `anchor="b"` seats the text at the box's bottom edge, 15pt up.
+        assert!(
+            frame
+                .bottom_offset
+                .is_some_and(|gap| (gap - 15.0).abs() < 0.01),
+            "bIns=190500 is 15pt: {:?}",
+            frame.bottom_offset
+        );
+        assert!(
+            frame.x.is_none() && frame.y.is_none(),
+            "aligned, not offset"
+        );
+    }
+
+    /// An anchor measured against something other than the page — a column,
+    /// a margin, a character — is left alone rather than placed on a guess.
+    #[test]
+    fn an_anchor_relative_to_something_else_yields_no_frame() {
+        let relative = FOOTER_ANCHOR.replace(r#"relativeFrom="page""#, r#"relativeFrom="column""#);
+        let anchors = scan_hf_anchors(&relative, &HashMap::new());
+        assert_eq!(anchors.len(), 1);
+        assert!(anchors[0].to_frame().is_none());
+    }
+
+    #[test]
+    fn a_self_closing_story_paragraph_advances_later_anchor_indices() {
+        let with_blank_paragraph: String = FOOTER_ANCHOR.replace("<w:p><w:r>", "<w:p/><w:p><w:r>");
+        let anchors = scan_hf_anchors(&with_blank_paragraph, &HashMap::new());
+
+        assert_eq!(anchors.len(), 1);
+        assert_eq!(anchors[0].story_paragraph_index, Some(1));
+    }
+
+    #[test]
+    fn header_footer_shape_indices_follow_inserted_text_box_paragraphs() {
+        let source_to_rendered_paragraphs: [usize; 3] = [0, 3, 4];
+
+        assert_eq!(
+            remap_hf_shape_paragraph_index(Some(1), &source_to_rendered_paragraphs),
+            Some(3)
+        );
+        assert_eq!(
+            remap_hf_shape_paragraph_index(Some(2), &source_to_rendered_paragraphs),
+            Some(4)
+        );
+        assert_eq!(
+            remap_hf_shape_paragraph_index(None, &source_to_rendered_paragraphs),
+            None
+        );
+    }
+
+    /// The header part of `003_FAKTURA.docx` (issue #961), trimmed to the
+    /// banner shape: a `custGeom` wedge under a two-stop `gradFill`, carrying
+    /// no text at all.
+    const HEADER_BANNER: &str = r#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+      xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+      xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+      xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">
+      <w:p><w:r><w:drawing><wp:anchor behindDoc="1" distL="114300" distR="114300">
+        <wp:positionH relativeFrom="page"><wp:align>center</wp:align></wp:positionH>
+        <wp:positionV relativeFrom="page"><wp:align>top</wp:align></wp:positionV>
+        <wp:extent cx="7735824" cy="4160520"/>
+        <wps:wsp><wps:spPr>
+          <a:custGeom><a:pathLst><a:path w="7738110" h="2906395">
+            <a:moveTo><a:pt x="0" y="0"/></a:moveTo>
+            <a:lnTo><a:pt x="7738110" y="0"/></a:lnTo>
+            <a:lnTo><a:pt x="7738110" y="1896461"/></a:lnTo>
+            <a:lnTo><a:pt x="0" y="2906395"/></a:lnTo>
+            <a:close/>
+          </a:path></a:pathLst></a:custGeom>
+          <a:gradFill flip="none" rotWithShape="1"><a:gsLst>
+            <a:gs pos="0"><a:schemeClr val="accent3"><a:lumMod val="40000"/><a:lumOff val="60000"/></a:schemeClr></a:gs>
+            <a:gs pos="100000"><a:schemeClr val="accent5"><a:lumMod val="100000"/></a:schemeClr></a:gs>
+          </a:gsLst><a:lin ang="1920000" scaled="0"/><a:tileRect/></a:gradFill>
+          <a:ln><a:noFill/></a:ln>
+        </wps:spPr>
+        <wps:txbx><w:txbxContent><w:p/></w:txbxContent></wps:txbx>
+        <wps:bodyPr lIns="91440" tIns="45720" rIns="91440" bIns="45720" anchor="ctr"/>
+        </wps:wsp>
+      </wp:anchor></w:drawing></w:r></w:p>
+    </w:hdr>"#;
+
+    fn accent_theme() -> HashMap<String, Color> {
+        HashMap::from([
+            ("accent3".to_string(), Color::new(0xA5, 0xA5, 0xA5)),
+            ("accent5".to_string(), Color::new(0x00, 0x80, 0x40)),
+        ])
+    }
+
+    /// The banner carries no text, so nothing about it reaches the paragraph
+    /// path — its geometry and fill have to be scanned as a shape or the
+    /// header renders blank (issue #961).
+    #[test]
+    fn a_fill_only_header_banner_is_scanned_as_a_shape() {
+        let anchors = scan_hf_anchors(HEADER_BANNER, &accent_theme());
+        assert_eq!(anchors.len(), 1, "one anchored shape: {anchors:?}");
+        let shapes = hf_anchored_shapes(&anchors);
+        assert_eq!(shapes.len(), 1, "the banner is drawable: {shapes:?}");
+        let banner = &shapes[0];
+
+        assert!(banner.behind_text, "behindDoc=\"1\"");
+        // 7735824 EMU is 609.12pt and 4160520 is 327.60pt.
+        assert!((banner.width - 609.12).abs() < 0.01, "{}", banner.width);
+        assert!((banner.height - 327.60).abs() < 0.01, "{}", banner.height);
+
+        let HeaderFooterShapeContent::Shape(shape) = &banner.content else {
+            panic!("a decorative banner shape");
+        };
+        let crate::ir::ShapeKind::Path { subpaths } = &shape.kind else {
+            panic!("a custGeom wedge, not {:?}", shape.kind);
+        };
+        assert_eq!(subpaths.len(), 1);
+        // The wedge's right edge stops at 1896461/2906395 of the path box,
+        // and the path box is stretched onto the shape's extent.
+        let right_edge: f64 = subpaths[0].vertices[2].1;
+        assert!((right_edge - 0.6525).abs() < 0.001, "{right_edge}");
+        assert!(
+            (subpaths[0].vertices[3].1 - 1.0).abs() < 0.001,
+            "the left edge drops to the bottom"
+        );
+    }
+
+    /// `<a:lin ang>` is in 60000ths of a degree, and each stop's scheme colour
+    /// carries `lumMod`/`lumOff` that decide what green it actually is.
+    #[test]
+    fn the_banner_gradient_resolves_its_scheme_stops() {
+        let anchors = scan_hf_anchors(HEADER_BANNER, &accent_theme());
+        let shapes = hf_anchored_shapes(&anchors);
+        let HeaderFooterShapeContent::Shape(shape) = &shapes[0].content else {
+            panic!("a decorative banner shape");
+        };
+        let gradient = shape.gradient_fill.as_ref().expect("a two-stop gradient");
+
+        assert!(
+            (gradient.angle - 32.0).abs() < 0.01,
+            "1920000/60000 is 32deg"
+        );
+        assert_eq!(gradient.stops.len(), 2);
+        assert!((gradient.stops[0].position - 0.0).abs() < 1e-9);
+        assert!((gradient.stops[1].position - 1.0).abs() < 1e-9);
+        // accent3 at lumMod 40% + lumOff 60% is far lighter than the flat
+        // theme colour, so an unresolved stop would be plainly wrong.
+        assert!(
+            gradient.stops[0].color != Color::new(0xA5, 0xA5, 0xA5),
+            "lumMod/lumOff applied: {:?}",
+            gradient.stops[0].color
+        );
+        assert_eq!(gradient.stops[1].color, Color::new(0x00, 0x80, 0x40));
+    }
+
+    /// An absent `<a:bodyPr>` inset falls back to ECMA-376's own default
+    /// rather than to zero.
+    #[test]
+    fn an_unstated_inset_takes_the_schema_default() {
+        let bare = FOOTER_ANCHOR.replace(
+            r#"lIns="254000" tIns="0" rIns="0" bIns="190500" anchor="b""#,
+            "",
+        );
+        let anchors = scan_hf_anchors(&bare, &HashMap::new());
+        let frame = anchors[0].to_frame().expect("a frame");
+        assert!((frame.inset_left - 7.2).abs() < 0.01, "91440 EMU is 7.2pt");
+        assert!(
+            frame.bottom_offset.is_none(),
+            "no `anchor=\"b\"`, so the text is not bottom-seated"
+        );
+    }
+}
+
+#[cfg(test)]
+mod body_pr_wrap_tests {
+    use super::*;
+
+    /// The sensitivity label of `003_FAKTURA.docx` (issue #967), trimmed to the
+    /// `<wps:bodyPr>` attributes that decide whether its one line breaks.
+    const LABEL: &str = r#"<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+      xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+      xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">
+      <w:p><w:r><w:drawing><wp:anchor distT="0" distB="0">
+        <wp:positionH relativeFrom="page"><wp:align>left</wp:align></wp:positionH>
+        <wp:positionV relativeFrom="page"><wp:align>bottom</wp:align></wp:positionV>
+        <wp:extent cx="1089660" cy="351790"/>
+        <wps:wsp><wps:bodyPr wrap="none" horzOverflow="overflow"
+          lIns="254000" tIns="0" rIns="0" bIns="190500" anchor="b"/></wps:wsp>
+      </wp:anchor></w:drawing></w:r></w:p>
+    </w:ftr>"#;
+
+    /// `wrap="none"` keeps the paragraph on one line and lets it hang out of
+    /// the text column; `horzOverflow="overflow"` beside it is what permits the
+    /// overhang. Ignoring the attribute broke a label 1.33pt wider than its
+    /// column into two lines (issue #967).
+    #[test]
+    fn a_body_pr_declaring_wrap_none_yields_a_non_wrapping_frame() {
+        let anchors = scan_hf_anchors(LABEL, &HashMap::new());
+        let frame = anchors[0].to_frame().expect("a page-relative frame");
+        assert!(!frame.wraps_text);
+    }
+
+    /// `wrap="square"` and an absent attribute both wrap, which is what every
+    /// text box did before the attribute was read at all.
+    #[test]
+    fn every_other_wrap_value_still_wraps() {
+        for markup in [
+            LABEL.replace(r#"wrap="none""#, r#"wrap="square""#),
+            LABEL.replace(r#"wrap="none""#, ""),
+        ] {
+            let anchors = scan_hf_anchors(&markup, &HashMap::new());
+            let frame = anchors[0].to_frame().expect("a page-relative frame");
+            assert!(frame.wraps_text, "{markup}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod structured_tag_tests {
+    use super::*;
+
+    fn page_field_paragraph() -> docx_rs::Paragraph {
+        docx_rs::Paragraph::new().add_run(
+            docx_rs::Run::new()
+                .add_field_char(docx_rs::FieldCharType::Begin, false)
+                .add_instr_text(docx_rs::InstrText::PAGE(docx_rs::InstrPAGE::new()))
+                .add_field_char(docx_rs::FieldCharType::Separate, false)
+                .add_text("1")
+                .add_field_char(docx_rs::FieldCharType::End, false),
+        )
+    }
+
+    fn nested_sdt_with_page_field() -> docx_rs::StructuredDataTag {
+        let inner = docx_rs::StructuredDataTag {
+            children: vec![docx_rs::StructuredDataTagChild::Paragraph(Box::new(
+                page_field_paragraph(),
+            ))],
+            ..Default::default()
+        };
+        docx_rs::StructuredDataTag {
+            children: vec![docx_rs::StructuredDataTagChild::StructuredDataTag(
+                Box::new(inner),
+            )],
+            ..Default::default()
+        }
+    }
+
+    fn contains_page_number(story: &HeaderFooter) -> bool {
+        story.paragraphs.iter().any(|paragraph| {
+            paragraph
+                .elements
+                .iter()
+                .any(|element| matches!(element, HFInline::PageNumber(_)))
+        })
+    }
+
+    #[test]
+    fn page_field_with_mergeformat_switch_resolves_as_a_page_number() {
+        let mut run = docx_rs::Run::new()
+            .add_field_char(docx_rs::FieldCharType::Begin, false)
+            .add_field_char(docx_rs::FieldCharType::Separate, false)
+            .add_text("2")
+            .add_field_char(docx_rs::FieldCharType::End, false);
+        run.children.insert(
+            1,
+            docx_rs::RunChild::InstrTextString(" PAGE   \\* MERGEFORMAT ".to_string()),
+        );
+        let paragraph = docx_rs::Paragraph::new().add_run(run);
+        let style_map = StyleMap::new();
+        let theme_fonts = ThemeFonts::default();
+        let styles = HeaderFooterStyleContext {
+            style_map: &style_map,
+            theme_fonts: &theme_fonts,
+            paragraph_property_defaults_are_declared: false,
+        };
+
+        let converted = convert_hf_paragraph(
+            &paragraph,
+            &ImageMap::new(),
+            false,
+            &[],
+            styles,
+            &PictureCropContext::default(),
+            &mut Vec::new(),
+        );
+
+        assert!(
+            converted
+                .elements
+                .iter()
+                .any(|element| matches!(element, HFInline::PageNumber(_))),
+            "PAGE's formatting switch should not make its cached result static: {:?}",
+            converted.elements
+        );
+    }
+
+    #[test]
+    fn nested_structured_tags_are_transparent_in_headers() {
+        let header = docx_rs::Header {
+            has_numbering: false,
+            children: vec![docx_rs::HeaderChild::StructuredDataTag(Box::new(
+                nested_sdt_with_page_field(),
+            ))],
+        };
+        let style_map = StyleMap::new();
+        let theme_fonts = ThemeFonts::default();
+        let styles = HeaderFooterStyleContext {
+            style_map: &style_map,
+            theme_fonts: &theme_fonts,
+            paragraph_property_defaults_are_declared: false,
+        };
+
+        let converted = convert_docx_header(&header, &ImageMap::new(), &[], &[], styles)
+            .expect("header SDT paragraph should be retained");
+
+        assert!(contains_page_number(&converted));
+    }
+
+    #[test]
+    fn structured_tags_are_transparent_in_footers() {
+        let footer = docx_rs::Footer {
+            has_numbering: false,
+            children: vec![docx_rs::FooterChild::StructuredDataTag(Box::new(
+                nested_sdt_with_page_field(),
+            ))],
+        };
+        let style_map = StyleMap::new();
+        let theme_fonts = ThemeFonts::default();
+        let styles = HeaderFooterStyleContext {
+            style_map: &style_map,
+            theme_fonts: &theme_fonts,
+            paragraph_property_defaults_are_declared: false,
+        };
+
+        let converted = convert_docx_footer(&footer, &ImageMap::new(), &[], &[], &[], styles)
+            .expect("footer SDT paragraph should be retained");
+
+        assert!(contains_page_number(&converted));
+    }
+}
+
+#[cfg(test)]
+mod horizontal_rule_scan_tests {
+    use super::*;
+    use crate::ir::{Alignment, HorizontalRulePaint, HorizontalRuleWidth};
+
+    /// One entry per paragraph the story converts as its own, in order: a
+    /// table's cell paragraphs, a text box's and an `mc:Fallback` copy's are
+    /// not among them, a content control's are, and an empty `<w:p/>` counts.
+    /// Each entry holds the rules its direct runs' `w:pict` draw (issue
+    /// #2251).
+    #[test]
+    fn scans_each_story_paragraphs_own_rules_in_story_order() {
+        let xml = r##"<w:hdr xmlns:w="urn:w" xmlns:v="urn:v" xmlns:o="urn:o" xmlns:mc="urn:mc">
+          <w:p><w:r><w:t>Title</w:t></w:r></w:p>
+          <w:tbl><w:tr><w:tc><w:p><w:r><w:pict>
+            <v:rect style="width:0;height:3pt" o:hr="t"/>
+          </w:pict></w:r></w:p></w:tc></w:tr></w:tbl>
+          <w:p/>
+          <w:p><w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:t>Choice</w:t></mc:Choice>
+            <mc:Fallback><w:pict><v:rect style="width:0;height:3pt" o:hr="t"/></w:pict></mc:Fallback>
+          </mc:AlternateContent></w:r></w:p>
+          <w:p><w:r><w:pict><v:shape><v:textbox><w:txbxContent>
+            <w:p><w:r><w:pict><v:rect style="width:0;height:3pt" o:hr="t"/></w:pict></w:r></w:p>
+          </w:txbxContent></v:textbox></v:shape></w:pict></w:r></w:p>
+          <w:sdt><w:sdtContent><w:p><w:r><w:pict>
+            <v:rect style="width:0;height:1.5pt" o:hralign="center" o:hr="t" fillcolor="#a0a0a0"/>
+          </w:pict></w:r></w:p></w:sdtContent></w:sdt>
+          <w:p><w:r><w:pict><v:rect style="width:100pt;height:20pt"/></w:pict></w:r><w:r><w:pict>
+            <v:rect style="width:0;height:2pt" o:hrpct="500" o:hralign="right" o:hr="t"/>
+          </w:pict></w:r></w:p>
+        </w:hdr>"##;
+
+        let shaded = |width: f64, height: f64, alignment: Alignment| HorizontalRule {
+            width: HorizontalRuleWidth::Fraction(width),
+            height,
+            alignment,
+            paint: HorizontalRulePaint::Shaded,
+        };
+        assert_eq!(
+            scan_story_horizontal_rules(xml),
+            vec![
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                vec![shaded(1.0, 1.5, Alignment::Center)],
+                vec![shaded(0.5, 2.0, Alignment::Right)],
+            ]
+        );
+    }
+}

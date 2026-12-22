@@ -1,0 +1,32 @@
+# Pagewright for Arch and CachyOS, made from the Linux release files.
+# build-all.sh fills in the version and puts the release tarball beside this file.
+pkgname=pagewright
+pkgver=@VERSION@
+pkgrel=1
+pkgdesc="Offline PDF editor and toolbox"
+arch=('x86_64')
+url="https://github.com/mrichman45/pagewright"
+license=('LicenseRef-Pagewright')
+depends=('glibc' 'gcc-libs' 'libxkbcommon' 'hicolor-icon-theme' 'curl' 'tar')
+optdepends=('tesseract: OCR'
+            'tesseract-data-eng: OCR in English'
+            'ghostscript: PDF/A, PDF/X and ink preview'
+            'libreoffice-fresh: old Office formats such as .doc and .ppt'
+            'sane: scanning'
+            'djvulibre: DjVu files'
+            'mupdf-tools: XPS files'
+            'polkit: installing updates from inside Pagewright')
+options=('!strip' '!debug')
+source=("pagewright-linux-x64.tar.gz")
+sha256sums=('SKIP')
+
+package() {
+  cd pagewright-linux
+  install -Dm755 pagewright "$pkgdir/usr/lib/pagewright/pagewright"
+  install -Dm644 libpdfium.so "$pkgdir/usr/lib/pagewright/libpdfium.so"
+  install -d "$pkgdir/usr/bin"
+  ln -s /usr/lib/pagewright/pagewright "$pkgdir/usr/bin/pagewright"
+  sed 's|^Exec=.*|Exec=/usr/lib/pagewright/pagewright %F|' pagewright.desktop | install -Dm644 /dev/stdin "$pkgdir/usr/share/applications/pagewright.desktop"
+  install -Dm644 pagewright.png "$pkgdir/usr/share/icons/hicolor/256x256/apps/pagewright.png"
+  install -Dm644 THIRD-PARTY.txt "$pkgdir/usr/share/licenses/pagewright/THIRD-PARTY.txt"
+}

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Pagewright
+GenericName=PDF Editor
+Comment=Edit, sign, convert and organize PDFs offline
+Exec=pagewright %F
+Icon=pagewright
+Terminal=false
+Categories=Office;Viewer;Graphics;
+MimeType=application/pdf;
+Keywords=pdf;sign;merge;split;compress;ocr;redact;
+StartupWMClass=pagewright
