@@ -106,8 +106,8 @@ npm run tauri build
 ```
 
 Output lands in `src-tauri/target/release/bundle/` as an AppImage and a `.deb`.
-For a plain binary, `src-tauri/target/release/ficshelf` (installed as
-`pagewright` by `sudo ./install-local.sh`, which replaces an earlier FicShelf
+For a plain binary, `src-tauri/target/release/pagewright` (installed by
+`sudo ./install-local.sh`, which replaces an earlier FicShelf
 install; `ficshelf` stays as a command that opens the library).
 
 The PDF editor comes from the pagewright repository at the commit named in
