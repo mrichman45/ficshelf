@@ -858,6 +858,10 @@ html[data-turn="none"] .turn-from-left { animation: none; }
 }
 #view-reader .bar button { background: transparent; border: none; color: #fff; }
 #view-reader .bar button.icon { min-width: 40px; font-size: 20px; justify-content: center; }
+/* A book opened from the file manager that is not in the library yet. */
+#view-reader .bar button.reader-add { flex: none; white-space: nowrap; font-size: 14px; padding: 5px 12px; margin: 0 4px; border: 1px solid rgba(255, 255, 255, 0.55); border-radius: 999px; }
+#view-reader .bar button.reader-add:hover { background: rgba(255, 255, 255, 0.15); }
+#view-reader .bar button.reader-add:disabled { opacity: 0.5; }
 .reader-titles { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; line-height: 1.2; }
 .reader-titles .reader-title {
   font-weight: 600;

@@ -2260,6 +2260,7 @@ function reportImport(report) {
 // --------------------------------------------------------------- reader
 
 function closeReader() {
+  setAddOffer(null);
   $("#ocr-overlay").hidden = true;
   ttsStop();
   closeSide();
@@ -9147,11 +9148,90 @@ function setMediaSession(book) {
   }
 }
 
+// ------------------------------------------- files opened from the file manager
+
+/// A file double-clicked in the file manager (or "Open with FicShelf") opens
+/// straight away. If it is not in the library the reader shows "Add to
+/// library"; until then nothing about it is kept (see open_file). When
+/// several files are opened at once the first is shown and the button adds
+/// them all.
+let addOffer = null;
+
+function setAddOffer(offer) {
+  addOffer = offer && (offer.book || offer.extra.length) ? offer : null;
+  const b = $("#reader-add");
+  b.hidden = !addOffer;
+  b.disabled = false;
+  if (addOffer) {
+    const n = (addOffer.book ? 1 : 0) + addOffer.extra.length;
+    b.textContent = n > 1 ? `＋ Add ${n} to library` : "＋ Add to library";
+  }
+}
+
+async function openRequestedFiles() {
+  let paths;
+  try {
+    paths = await invoke("take_open_requests");
+  } catch {
+    return;
+  }
+  if (!paths.length) return;
+  let opened;
+  try {
+    opened = await call("open_file", { path: paths[0] });
+  } catch {
+    return;
+  }
+  const { book, in_library } = opened;
+  const extra = paths.slice(1);
+  if (book.drm) {
+    // Not opened elsewhere: the file manager may have sent it here because
+    // FicShelf is the default reader, which would send it straight back.
+    toast(`“${book.title}” is locked with ${book.drm}, which FicShelf cannot open.`, true);
+    return;
+  }
+  await openBook(book.id);
+  setAddOffer({ book: in_library ? null : notes.book, extra });
+  if (!in_library) toast(`“${book.title}” is not in your library. Use Add to library to keep it there.`);
+  else if (extra.length) toast(`${extra.length + 1} files were opened; this is the first.`);
+}
+
+$("#reader-add").addEventListener("click", async () => {
+  const offer = addOffer;
+  if (!offer) return;
+  $("#reader-add").disabled = true;
+  try {
+    let added = 0;
+    let title = "";
+    if (offer.book) {
+      const entry = await call("add_opened_file", { id: offer.book.id });
+      // The open reader holds this object, so from here on its position,
+      // reading time and highlights are saved to the library entry.
+      Object.assign(offer.book, entry);
+      title = entry.title;
+      added++;
+    }
+    if (offer.extra.length) {
+      const r = await call("import_paths", { paths: offer.extra });
+      added += r.added.length;
+      if (!title && r.added[0]) title = r.added[0].title;
+    }
+    setAddOffer(null);
+    await refreshLibrary();
+    toast(added === 1 ? `Added “${title}” to your library.` : `Added ${added} books to your library.`);
+  } catch {
+    $("#reader-add").disabled = false;
+  }
+});
+
+onEvent("open-files", openRequestedFiles);
+
 // ----------------------------------------------------------------- boot
 
 (async function boot() {
   renderShelfTabs();
   await refreshLibrary();
+  openRequestedFiles();
   await refreshSavedSearches();
   await refreshSettings();
   renderUpdates(await call("list_updates"));

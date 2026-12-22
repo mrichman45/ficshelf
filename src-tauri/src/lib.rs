@@ -49,6 +49,11 @@ pub struct AppState {
     /// Where downloaded works are written. Books imported from elsewhere stay
     /// where they are; only AO3 downloads land here.
     library_dir: Mutex<PathBuf>,
+    /// Files opened from the file manager that are not in the library. They
+    /// get negative ids, live only until FicShelf closes, and nothing about
+    /// them (position, sessions, highlights) is written to the database
+    /// unless she adds them.
+    visiting: Mutex<std::collections::HashMap<i64, db::Book>>,
 }
 
 /// Commands return a plain string error because that is what the front end can
@@ -98,6 +103,112 @@ fn format_of(path: &Path) -> Option<&'static str> {
         return archive::is_image_folder(path).then_some("cbz");
     }
     util::kind_of_ext(&path.extension()?.to_string_lossy())
+}
+
+/// Files handed to FicShelf on its command line (double-clicked in a file
+/// manager, or "Open with"), waiting for the front end to collect them.
+static OPEN_REQUESTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// The readable files among command-line arguments: flags and the program's
+/// own path are skipped, file:// URLs and paths relative to `cwd` resolved.
+fn open_args(args: &[String], cwd: &Path) -> Vec<String> {
+    args.iter()
+        .skip(1)
+        .filter(|a| !a.starts_with('-'))
+        .filter_map(|a| {
+            let p = if a.starts_with("file://") {
+                url::Url::parse(a).ok()?.to_file_path().ok()?
+            } else {
+                let p = PathBuf::from(a);
+                if p.is_relative() { cwd.join(p) } else { p }
+            };
+            let p = p.canonicalize().unwrap_or(p);
+            (p.is_file() && matches!(format_of(&p), Some("epub" | "pdf" | "cbz" | "mobi")))
+                .then(|| p.to_string_lossy().to_string())
+        })
+        .collect()
+}
+
+/// The book for an id: one in the library, or one opened from the file
+/// manager and not added.
+fn find_book(state: &AppState, conn: &rusqlite::Connection, id: i64) -> Result<db::Book, String> {
+    if id < 0 {
+        return state.visiting.lock().map_err(err)?.get(&id).cloned()
+            .ok_or_else(|| "that file is no longer open".to_string());
+    }
+    db::get_book(conn, id)
+        .map_err(chain)?
+        .ok_or_else(|| "that book is not in the library".to_string())
+}
+
+/// Collect the files FicShelf was asked to open since the last call.
+#[tauri::command]
+fn take_open_requests() -> Vec<String> {
+    OPEN_REQUESTS.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default()
+}
+
+#[derive(Serialize)]
+struct OpenedFile {
+    book: db::Book,
+    in_library: bool,
+}
+
+/// A file from the file manager, ready to open: the library's own entry
+/// when it is already there, otherwise a temporary one that the reader can
+/// show without adding it.
+#[tauri::command]
+fn open_file(state: State<'_, AppState>, path: String) -> Result<OpenedFile, String> {
+    let p = PathBuf::from(&path);
+    let p = p.canonicalize().unwrap_or(p);
+    let format = format_of(&p)
+        .filter(|f| matches!(*f, "epub" | "pdf" | "cbz" | "mobi"))
+        .ok_or_else(|| format!("FicShelf cannot open {}", p.display()))?;
+    let path_str = p.to_string_lossy().to_string();
+    let conn = state.conn.lock().map_err(err)?;
+    if let Some(book) = db::list_books(&conn, "added").map_err(chain)?.into_iter().find(|b| b.path == path_str) {
+        return Ok(OpenedFile { book, in_library: true });
+    }
+    let mut visiting = state.visiting.lock().map_err(err)?;
+    if let Some(book) = visiting.values().find(|b| b.path == path_str) {
+        return Ok(OpenedFile { book: book.clone(), in_library: false });
+    }
+    let (mut title, mut author, mut drm) = (stem_title(&p), None, None);
+    match format {
+        "epub" => {
+            drm = archive::epub_drm(&p).unwrap_or(None).map(str::to_string);
+            if let Ok(info) = archive::read_epub(&p) {
+                if let Some(t) = info.title.filter(|t| !t.trim().is_empty()) {
+                    title = t;
+                }
+                author = info.author;
+            }
+        }
+        "pdf" => drm = archive::pdf_drm(&p).unwrap_or(None).map(str::to_string),
+        _ => {}
+    }
+    let id = visiting.keys().min().copied().unwrap_or(0).min(0) - 1;
+    let book = db::Book {
+        id, path: path_str, format: format.to_string(), title, author, has_cover: false,
+        added_at: 0, last_opened_at: None, position: None, ao3_work_id: None, chapters_seen: None,
+        chapters_total: None, complete: false, last_checked_at: None, has_update: false, missing: false,
+        series: None, series_index: None, folder: None, edited: false, drm, tags: vec![], rating: None,
+        status: None, ao3_rating: None, fandoms: vec![], webtoon: false, source_url: None, story_status: None,
+    };
+    visiting.insert(id, book.clone());
+    Ok(OpenedFile { book, in_library: false })
+}
+
+/// Add a file that was opened from the file manager to the library, where
+/// it is, and return its library entry.
+#[tauri::command]
+fn add_opened_file(state: State<'_, AppState>, id: i64) -> Result<db::Book, String> {
+    let path = state.visiting.lock().map_err(err)?.get(&id).map(|b| b.path.clone())
+        .ok_or_else(|| "that file is no longer open".to_string())?;
+    let conn = state.conn.lock().map_err(err)?;
+    let p = PathBuf::from(&path);
+    let book = import_one(&conn, &p, parent_name(&p).as_deref()).map_err(chain)?;
+    state.visiting.lock().map_err(err)?.remove(&id);
+    Ok(book)
 }
 
 fn stem_title(path: &Path) -> String {
@@ -734,9 +845,7 @@ fn open_book(
     id: i64,
 ) -> Result<OpenedBook, String> {
     let conn = state.conn.lock().map_err(err)?;
-    let book = db::get_book(&conn, id)
-        .map_err(chain)?
-        .ok_or_else(|| "that book is not in the library".to_string())?;
+    let book = find_book(&state, &conn, id)?;
 
     // The EPUB and PDF readers load the file through the asset protocol,
     // whose static scope only covers the home and app-data folders. A book
@@ -768,10 +877,7 @@ fn open_book(
 async fn book_bytes(state: State<'_, AppState>, id: i64) -> Result<tauri::ipc::Response, String> {
     let path = {
         let conn = state.conn.lock().map_err(err)?;
-        db::get_book(&conn, id)
-            .map_err(chain)?
-            .ok_or_else(|| "that book is not in the library".to_string())?
-            .path
+        find_book(&state, &conn, id)?.path
     };
     // Kindle books are read as the EPUB they convert to, made once and kept
     // until the file changes.
@@ -784,7 +890,7 @@ async fn book_bytes(state: State<'_, AppState>, id: i64) -> Result<tauri::ipc::R
         let bytes = tauri::async_runtime::spawn_blocking({
             let dir = state.library_dir.lock().map_err(err)?.join(".converted");
             let path = path.clone();
-            move || mended_epub(&dir, id, Path::new(&path), bytes)
+            move || if id < 0 { epubfix::mend(&bytes).ok().flatten().unwrap_or(bytes) } else { mended_epub(&dir, id, Path::new(&path), bytes) }
         })
         .await
         .map_err(err)?;
@@ -898,10 +1004,7 @@ async fn convert_book(app: tauri::AppHandle, id: i64) -> Result<db::Book, String
 fn cbz_page(state: State<'_, AppState>, id: i64, name: String) -> Result<String, String> {
     let path = {
         let conn = state.conn.lock().map_err(err)?;
-        db::get_book(&conn, id)
-            .map_err(chain)?
-            .ok_or_else(|| "that book is not in the library".to_string())?
-            .path
+        find_book(&state, &conn, id)?.path
     };
     let (bytes, mime) = archive::cbz_page(Path::new(&path), &name).map_err(chain)?;
     Ok(data_url(&bytes, &mime))
@@ -1504,6 +1607,9 @@ fn record_session(
     seconds: i64,
     pages: i64,
 ) -> Result<(), String> {
+    if book_id < 0 {
+        return Ok(()); // opened from the file manager, not in the library
+    }
     let conn = state.conn.lock().map_err(err)?;
     db::record_session(&conn, book_id, started, ended, seconds, pages).map_err(chain)
 }
@@ -1713,10 +1819,7 @@ fn open_externally(app: tauri::AppHandle, state: State<'_, AppState>, id: i64) -
     use tauri_plugin_opener::OpenerExt;
     let path = {
         let conn = state.conn.lock().map_err(err)?;
-        db::get_book(&conn, id)
-            .map_err(chain)?
-            .ok_or_else(|| "that book is not in the library".to_string())?
-            .path
+        find_book(&state, &conn, id)?.path
     };
     app.opener()
         .open_path(path, None::<&str>)
@@ -2617,6 +2720,9 @@ fn add_annotation(
     note: Option<String>,
     color: String,
 ) -> Result<db::Annotation, String> {
+    if book_id < 0 {
+        return Err("Add this book to your library to keep highlights and notes.".into());
+    }
     if cfi.trim().is_empty() {
         return Err("nothing was selected".into());
     }
@@ -3491,11 +3597,15 @@ pub fn run() {
     if std::env::args().any(|a| a == "--update") {
         UPDATE_REQUESTED.store(true, std::sync::atomic::Ordering::Relaxed);
     }
+    let cwd = std::env::current_dir().unwrap_or_default();
+    if let Ok(mut q) = OPEN_REQUESTS.lock() {
+        q.extend(open_args(&std::env::args().collect::<Vec<_>>(), &cwd));
+    }
     let builder = tauri::Builder::default();
     // A second FicShelf (from the icon's menu, say) hands over to the one
     // already open instead.
     #[cfg(desktop)]
-    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
         use tauri::Emitter;
         if let Some(w) = app.get_webview_window("main") {
             w.unminimize().ok();
@@ -3505,6 +3615,14 @@ pub fn run() {
         if args.iter().any(|a| a == "--update") {
             UPDATE_REQUESTED.store(true, std::sync::atomic::Ordering::Relaxed);
             app.emit("update-requested", ()).ok();
+        }
+        // A file double-clicked while FicShelf is already open.
+        let files = open_args(&args, Path::new(&cwd));
+        if !files.is_empty() {
+            if let Ok(mut q) = OPEN_REQUESTS.lock() {
+                q.extend(files);
+            }
+            app.emit("open-files", ()).ok();
         }
     }));
     builder
@@ -3531,6 +3649,7 @@ pub fn run() {
             std::fs::create_dir_all(&library_dir).ok();
 
             app.manage(AppState {
+                visiting: Mutex::new(std::collections::HashMap::new()),
                 conn: Mutex::new(conn),
                 ao3: ao3::Ao3Client::new(Some(data_dir.join("ao3-cooldown")))?,
                 sync: sync::SyncState::default(),
@@ -3540,6 +3659,9 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            take_open_requests,
+            open_file,
+            add_opened_file,
             list_books,
             open_link,
             opds_servers,
