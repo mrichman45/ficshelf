@@ -520,7 +520,11 @@ impl App {
             for v in ["LD_LIBRARY_PATH", "GTK_PATH", "GIO_MODULE_DIR", "GDK_PIXBUF_MODULE_FILE", "GSETTINGS_SCHEMA_DIR", "XDG_DATA_DIRS"] { cmd.env_remove(v); }
         }
         match cmd.spawn() {
-            Ok(_) => self.say("Opened in FicShelf."),
+            Ok(mut child) => {
+                // Collected when it exits, so it doesn't linger as a defunct process.
+                std::thread::spawn(move || child.wait().ok());
+                self.say("Opened in FicShelf.")
+            }
             Err(e) => self.fail(format!("Could not start FicShelf: {e}")),
         }
     }
