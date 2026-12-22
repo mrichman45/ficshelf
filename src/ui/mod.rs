@@ -503,6 +503,27 @@ impl App {
         files.into_iter().for_each(|f| a.open_path(f, None));
         a
     }
+    /// Hand the open PDF to FicShelf, the reading library that ships with
+    /// Pagewright. FicShelf reads the file from disk, so unsaved changes have
+    /// to be saved first. It opens with "Add To Library" if it isn't there.
+    fn open_in_ficshelf(&mut self) {
+        let Some(d) = self.doc() else { return };
+        let (path, dirty) = (d.path.clone(), d.dirty);
+        let Some(path) = path else { return self.say("Save this PDF first, then open it in FicShelf.") };
+        if dirty { return self.say("Save your changes first, then open it in FicShelf."); }
+        let Some(exe) = ficshelf_exe() else { return };
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg(&path);
+        // From inside an AppImage, its bundled-library settings would be
+        // inherited by FicShelf and could break its own.
+        if std::env::var_os("APPIMAGE").is_some() {
+            for v in ["LD_LIBRARY_PATH", "GTK_PATH", "GIO_MODULE_DIR", "GDK_PIXBUF_MODULE_FILE", "GSETTINGS_SCHEMA_DIR", "XDG_DATA_DIRS"] { cmd.env_remove(v); }
+        }
+        match cmd.spawn() {
+            Ok(_) => self.say("Opened in FicShelf."),
+            Err(e) => self.fail(format!("Could not start FicShelf: {e}")),
+        }
+    }
     fn say(&mut self, t: impl Into<String>) {
         let until = self.ctx.input(|i| i.time) + 6.;
         self.toasts.push(Toast { text: t.into(), bad: false, until });
@@ -1778,6 +1799,7 @@ impl App {
                     ui.separator();
                     if big(ui, ic::BOOKMARK_SIMPLE, "Bookmarks", side == Side::Outline, true) { let d = self.doc().unwrap(); d.side = if side == Side::Outline { Side::None } else { Side::Outline }; }
                     if big(ui, if self.voice.is_some() { ic::STOP } else { ic::SPEAKER_HIGH }, if self.voice.is_some() { "Stop" } else { "Read Aloud" }, self.voice.is_some(), true) { self.read_aloud(); }
+                    if ficshelf_exe().is_some() && big(ui, ic::BOOKS, "Open In FicShelf", false, true) { self.open_in_ficshelf(); }
                     m(ui, &[(ic::CAMERA, "Snapshot", Mode::Snapshot)]);
                     if big(ui, ic::STACK, "Layers", false, !ro) { self.open_layers(); }
                 }
@@ -3275,4 +3297,25 @@ fn next_range(r: &str, count: Option<usize>) -> Option<String> {
     // Already at the end: keep the same pages
     if count.is_some_and(|c| n >= c) { return None; }
     Some(format!("{}-", n + 1))
+}
+
+/// FicShelf, when it is installed: the path the combined AppImage gives in
+/// FICSHELF, beside Pagewright (the combined Windows install), then where
+/// FicShelf's own installers put it. Looked up once.
+fn ficshelf_exe() -> Option<&'static std::path::Path> {
+    static EXE: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    EXE.get_or_init(|| {
+        use std::path::PathBuf;
+        if let Some(p) = std::env::var_os("FICSHELF").map(PathBuf::from).filter(|p| p.is_file()) { return Some(p); }
+        let name = if cfg!(windows) { "FicShelf.exe" } else { "ficshelf" };
+        let mut places: Vec<PathBuf> = Vec::new();
+        if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.to_path_buf())) { places.push(dir.join(name)); }
+        if cfg!(windows) {
+            if let Some(l) = std::env::var_os("LOCALAPPDATA") { places.push(PathBuf::from(l).join("FicShelf").join(name)); }
+            if let Some(p) = std::env::var_os("ProgramFiles") { places.push(PathBuf::from(p).join("FicShelf").join(name)); }
+        } else if let Some(path) = std::env::var_os("PATH") {
+            places.extend(std::env::split_paths(&path).map(|d| d.join(name)));
+        }
+        places.into_iter().find(|p| p.is_file())
+    }).as_deref()
 }

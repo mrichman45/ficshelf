@@ -80,10 +80,26 @@ pub fn newer(a: &str, b: &str) -> bool {
     parse(a) > parse(b)
 }
 
+/// The Readwright version, when this Pagewright came with Readwright
+/// (Pagewright and FicShelf in one package). Readwright's AppImage says so in
+/// READWRIGHT; its other installs put a `readwright` file holding the version
+/// beside the program. Such a copy is updated by updating Readwright, never
+/// by Pagewright's own files, which would split the two apart.
+fn readwright_version() -> Option<String> {
+    if let Some(v) = std::env::var("READWRIGHT").ok().filter(|v| !v.trim().is_empty()) {
+        return Some(v.trim().to_string());
+    }
+    let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
+    let v = std::fs::read_to_string(exe.parent()?.join("readwright")).ok()?;
+    Some(v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
 /// The newest release, if it is newer than this one
 pub fn check() -> Result<Option<Release>> {
+    let suite = readwright_version();
+    let repo = if suite.is_some() { "mrichman45/readwright" } else { REPO };
     let out = curl()
-        .args(["-H", "Accept: application/vnd.github+json", &format!("https://api.github.com/repos/{REPO}/releases/latest")])
+        .args(["-H", "Accept: application/vnd.github+json", &format!("https://api.github.com/repos/{repo}/releases/latest")])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
@@ -97,6 +113,15 @@ pub fn check() -> Result<Option<Release>> {
     }
     let j: serde_json::Value = serde_json::from_slice(&out.stdout).context("GitHub sent an answer Pagewright could not read.")?;
     let tag = j["tag_name"].as_str().unwrap_or_default();
+    if let Some(mine) = suite {
+        if !newer(tag, &mine) {
+            return Ok(None);
+        }
+        bail!(
+            "Readwright {} is available (you have {mine}). Download it from github.com/mrichman45/readwright/releases; it updates Pagewright and FicShelf together.",
+            tag.trim_start_matches(['v', 'V'])
+        );
+    }
     // For testing the whole path: pretend to be an older version
     let mine = std::env::var("PAGEWRIGHT_AS_VERSION").unwrap_or(env!("CARGO_PKG_VERSION").into());
     if !newer(tag, &mine) {
