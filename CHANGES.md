@@ -2,6 +2,11 @@
 
 Each release's section here is shown at the top of its page on GitHub.
 
+## 3.0.2
+
+- **A pacman package for CachyOS and Arch**: `pagewright-3.0.2-1-x86_64.pkg.tar.zst`. Install it with `sudo pacman -U`, and pacman brings in everything Pagewright needs, above all WebKitGTK, and keeps it. Without WebKitGTK, Pagewright can't start at all, and an orphan clean-up could remove it when FicShelf was installed with `install-local.sh`. **Check for updates** installs new versions of the package the same way.
+- `install-local.sh` now stops and says how to install WebKitGTK if it's missing, instead of installing a program that can't start.
+
 ## 3.0.1
 
 - **Bookmarks in the PDF editor** (View → Bookmarks): drag a bookmark to reorder it, or drop it onto another to put it inside. Right-click for **Move Up**, **Move Down**, **Indent**, **Outdent** and **Point to This Page**, which sends the bookmark to the page you're on.
