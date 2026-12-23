@@ -1,0 +1,86 @@
+# Pagewright (the PDF editor and the FicShelf library in one) for Arch and
+# CachyOS, made from the Linux release files, not rebuilt: the release build
+# carries FicShelf's sync and tracker sign-in keys.
+#
+# GitHub Actions fills in the version and puts the release tarball beside
+# this file. pacman installs what the program needs (WebKitGTK above all),
+# keeps it updated, and never removes it as an orphan while Pagewright is
+# installed.
+pkgname=pagewright
+pkgver=@VERSION@
+pkgrel=1
+pkgdesc="PDF editor and reading library (EPUB, PDF, comics, AO3)"
+arch=('x86_64')
+url="https://github.com/mrichman45/ficshelf"
+license=('LicenseRef-Pagewright')
+# The library's window (WebKitGTK) and the editor's (it loads these itself).
+depends=('webkit2gtk-4.1' 'gtk3' 'librsvg' 'glibc' 'gcc-libs'
+         'libxkbcommon' 'libglvnd' 'wayland' 'libx11' 'libxcursor' 'libxi' 'libxrandr'
+         'hicolor-icon-theme' 'curl' 'tar'
+         'polkit')  # installing updates from inside Pagewright
+optdepends=('gst-plugins-good: playing podcasts and audiobooks'
+            'gst-libav: AAC/M4B audiobooks'
+            'appmenu-gtk-module: menus in a global menu bar'
+            'tesseract: OCR in the PDF editor'
+            'tesseract-data-eng: OCR in English'
+            'ghostscript: PDF/A, PDF/X and ink preview'
+            'libreoffice-fresh: old Office formats such as .doc and .ppt'
+            'sane: scanning'
+            'djvulibre: DjVu files'
+            'mupdf-tools: XPS files')
+provides=('ficshelf')
+conflicts=('ficshelf')
+install=pagewright.install
+options=('!strip' '!debug')
+source=("Pagewright_${pkgver}_linux-arch-cachyos.tar.gz::https://github.com/mrichman45/ficshelf/releases/download/v${pkgver}/Pagewright_${pkgver}_linux-arch-cachyos.tar.gz")
+sha256sums=('SKIP')
+
+package() {
+  install -Dm755 src-tauri/target/release/ficshelf "$pkgdir/usr/bin/pagewright"
+  # "ficshelf" opens the library.
+  printf '#!/bin/sh\nexec /usr/bin/pagewright --library "$@"\n' |
+    install -Dm755 /dev/stdin "$pkgdir/usr/bin/ficshelf"
+
+  local I="$pkgdir/usr/share/icons/hicolor"
+  install -Dm644 src-tauri/icons-desktop/32x32.png      "$I/32x32/apps/pagewright.png"
+  install -Dm644 src-tauri/icons-desktop/128x128.png    "$I/128x128/apps/pagewright.png"
+  install -Dm644 src-tauri/icons-desktop/128x128@2x.png "$I/256x256/apps/pagewright.png"
+
+  install -Dm644 /dev/stdin "$pkgdir/usr/share/applications/pagewright.desktop" <<D
+[Desktop Entry]
+Type=Application
+Name=Pagewright
+GenericName=PDF Editor and Reading Library
+Comment=Edit PDFs, and read and organise EPUB, PDF and CBZ files
+Exec=/usr/bin/pagewright %F
+Icon=pagewright
+Terminal=false
+Categories=Office;Viewer;
+Keywords=pdf;editor;ebook;epub;comic;cbz;fanfiction;ao3;library;
+StartupWMClass=pagewright
+MimeType=application/epub+zip;application/pdf;
+Actions=library;update;
+
+[Desktop Action library]
+Name=Library
+Icon=pagewright
+Exec=/usr/bin/pagewright --library
+
+[Desktop Action update]
+Name=Check for updates now
+Icon=system-software-update
+Exec=/usr/bin/pagewright --update
+D
+  # Hidden; named after the library window's app id, so Wayland compositors
+  # (Plasma included) give that window Pagewright's name and icon.
+  install -Dm644 /dev/stdin "$pkgdir/usr/share/applications/org.ficshelf.app.desktop" <<D
+[Desktop Entry]
+Type=Application
+Name=Pagewright Library
+Exec=/usr/bin/pagewright --library %F
+Icon=pagewright
+Terminal=false
+NoDisplay=true
+StartupWMClass=org.ficshelf.app
+D
+}

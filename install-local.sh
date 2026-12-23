@@ -61,6 +61,16 @@ if [[ "${1:-}" == "--uninstall" ]]; then
   exit 0
 fi
 
+# The library's window needs WebKitGTK; without it Pagewright cannot start
+# at all. The pacman package (pagewright-…-x86_64.pkg.tar.zst on the release
+# page) installs it and keeps it; this script cannot.
+if ! ldconfig -p 2>/dev/null | grep -q 'libwebkit2gtk-4\.1\.so\.0'; then
+  echo "WebKitGTK is not installed, and Pagewright needs it to start." >&2
+  echo "Install it first:  sudo pacman -S --needed --asexplicit webkit2gtk-4.1" >&2
+  echo "(or use the pacman package from the release page, which brings it along)" >&2
+  exit 1
+fi
+
 if [[ ! -x "$BIN" ]]; then
   echo "No build found at $BIN" >&2
   echo "Build first:  npm install && npm run tauri build -- --no-bundle" >&2

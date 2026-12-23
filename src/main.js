@@ -7768,7 +7768,7 @@ onEvent("update-progress", ({ payload }) => {
   const { got, total, installing } = payload || {};
   if (installing) {
     $("#update-status").textContent =
-      selfUpdate.kind === "linux" ? "Installing… enter your password when asked." : "Installing…";
+      selfUpdate.kind === "linux" || selfUpdate.kind === "pacman" ? "Installing… enter your password when asked." : "Installing…";
     busy($("#update-busy"), true);
     return;
   }

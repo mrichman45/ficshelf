@@ -92,6 +92,23 @@ which have new chapters, so you can download the newer version.
 
 ---
 
+## Installing on CachyOS / Arch
+
+Use the pacman package from the
+[latest release](https://github.com/mrichman45/ficshelf/releases/latest):
+
+```fish
+sudo pacman -U pagewright-*-x86_64.pkg.tar.zst
+```
+
+pacman installs what Pagewright needs (WebKitGTK above all) and keeps it, so
+an orphan clean-up can't take it away, and **Check for updates** inside
+Pagewright installs new versions the same way. It replaces an earlier
+`pagewright` package; a copy installed with `install-local.sh` should be
+removed (`sudo ./install-local.sh --uninstall`; the library is kept). The
+package is made in GitHub Actions from the release build
+([`packaging/arch`](packaging/arch/PKGBUILD)).
+
 ## Building
 
 You need [Rust](https://rustup.rs) and [Node 20+](https://nodejs.org).
@@ -213,7 +230,8 @@ GitHub Actions builds every platform. To publish a new version:
 
 That sets the version everywhere it lives, commits, tags `v0.2.0` and pushes.
 About fifteen minutes later the **Releases** page has the Windows installer,
-the three Linux files and the signed Android APK, under headings saying
+the Linux files (with the pacman package for Arch and CachyOS) and the
+signed Android APK, under headings saying
 which is which. Versions must only go up: Android refuses to install an
 older version over a newer one.
 

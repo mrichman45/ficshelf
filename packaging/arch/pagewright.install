@@ -1,0 +1,16 @@
+# A copy installed earlier with install-local.sh, in /usr/local, would be the
+# one that starts (it comes first), so say how to remove it.
+_local_copy() {
+  if [ -e /usr/local/bin/pagewright ] || [ -e /usr/local/share/applications/pagewright.desktop ]; then
+    echo ":: An older Pagewright installed with install-local.sh is in /usr/local and would"
+    echo "   start instead of this one. Remove it (your library is kept) with:"
+    echo "   sudo rm -f /usr/local/bin/pagewright /usr/local/bin/pagewright-previous /usr/local/bin/ficshelf \\"
+    echo "     /usr/local/share/applications/pagewright.desktop /usr/local/share/applications/org.ficshelf.app.desktop"
+  fi
+}
+post_install() {
+  _local_copy
+}
+post_upgrade() {
+  _local_copy
+}
