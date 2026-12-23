@@ -232,13 +232,49 @@ jobs:
           if-no-files-found: error
           path: out/*.apk
 
+  arch:
+    name: Arch package
+    # The pacman package for Arch and CachyOS, made from the Linux build's
+    # files (packaging/arch). pacman then installs and keeps what the program
+    # needs, WebKitGTK above all.
+    needs: [desktop]
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v7
+        with:
+          name: FicShelf-Linux
+          path: linux
+
+      - name: Build the package
+        run: |
+          pacman -Syu --noconfirm --needed base-devel nodejs
+          version="$(node -p "require('./package.json').version")"
+          useradd -m builder
+          mkdir -p work out
+          cp packaging/arch/PKGBUILD packaging/arch/pagewright.install work/
+          sed -i "s/@VERSION@/${version}/" work/PKGBUILD
+          cp "linux/Pagewright_${version}_linux-arch-cachyos.tar.gz" work/
+          chown -R builder work out
+          # -d: the package lists its dependencies; this builder needn't install them.
+          su builder -c "cd work && PKGDEST=$PWD/out makepkg -d --noconfirm"
+          ls -l out
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: FicShelf-Arch
+          path: out/*.pkg.tar.zst
+          if-no-files-found: error
+
   release:
     name: Publish release
     # A pushed v* tag, or a hand-started run with "release" ticked (which
     # tags the commit itself, for when a tag cannot be pushed from where you
     # are).
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release)
-    needs: [tests, desktop, android]
+    needs: [tests, desktop, android, arch]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -269,18 +305,21 @@ jobs:
           cat >> notes.md <<'EOF'
           ## Which file do I want?
 
+          On computers the program is **Pagewright**, the PDF editor and the FicShelf library in one. On Android it's **FicShelf**.
+
           **Windows**
-          - `FicShelf_…_x64-setup.exe`: the installer. Download it and run it.
-          - `FicShelf_…_x64_en-US.msi`: the same thing as an MSI, if you prefer it.
+          - `Pagewright_…_x64-setup.exe`: the installer. Download it and run it.
+          - `Pagewright_…_x64_en-US.msi`: the same thing as an MSI, if you prefer it.
 
           **Linux**
-          - `FicShelf_…_linux-arch-cachyos.tar.gz`: Arch and CachyOS. Unpack it and run `sudo ./install-local.sh`.
-          - `FicShelf_…_amd64.AppImage`: any distro. Make it executable and run it.
-          - `FicShelf_…_amd64.deb`: Ubuntu, Mint, Pop!_OS and Debian.
+          - `pagewright-…-x86_64.pkg.tar.zst`: Arch and CachyOS. Install it with `sudo pacman -U pagewright-…-x86_64.pkg.tar.zst`; pacman brings in everything it needs.
+          - `Pagewright_…_linux-arch-cachyos.tar.gz`: Arch and CachyOS without pacman managing it. Unpack it and run `sudo ./install-local.sh`.
+          - `Pagewright_…_amd64.AppImage`: any distro. Make it executable and run it.
+          - `Pagewright_…_amd64.deb`: Ubuntu, Mint, Pop!_OS and Debian.
 
           **Android**
           - `FicShelf_…_android-arm64.apk`: Galaxy and other 64-bit ARM phones. Open it on the phone and allow installing from this source when asked.
           EOF
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "FicShelf $TAG" --notes-file notes.md \
-            dist/FicShelf-Windows/* dist/FicShelf-Linux/* dist/FicShelf-Android/*
+            --title "Pagewright and FicShelf $TAG" --notes-file notes.md \
+            dist/FicShelf-Windows/* dist/FicShelf-Linux/* dist/FicShelf-Android/* dist/FicShelf-Arch/*
