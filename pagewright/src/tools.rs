@@ -1233,13 +1233,18 @@ pub fn office(f: &Path, dir: &Path) -> Result<PathBuf> {
 /// `fix`: when a table column in a Word file is too narrow for its words, convert a copy with it widened.
 pub fn office_with(f: &Path, dir: &Path, fix: bool) -> Result<PathBuf> {
     let mut f = f.to_path_buf();
-    if fix && crate::import::is_word(&f) {
-        if let Some((v, bad)) = std::fs::read(&f).ok().and_then(|r| crate::wordtable::fix_docx(&r)) {
+    let name = f.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let e = f.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+    // Other word-processor files are read as .docx first, through LibreOffice, to look at their tables.
+    let as_word = if fix && OTHER_WORD.contains(&e.as_str()) && libreoffice().is_some() { libre_as(&f, &dir.join("asword"), "docx").ok() } else { None };
+    if fix && (crate::import::is_word(&f) || as_word.is_some()) {
+        if let Some((v, bad)) = std::fs::read(as_word.as_ref().unwrap_or(&f)).ok().and_then(|r| crate::wordtable::fix_docx(&r)) {
             let d = dir.join("fixed");
             std::fs::create_dir_all(&d)?;
-            let copy = d.join(f.file_name().unwrap_or_default());
+            let stem = f.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            let copy = d.join(if as_word.is_some() { format!("{stem}.docx") } else { name.clone() });
             std::fs::write(&copy, v)?;
-            NOTES.lock().unwrap_or_else(|e| e.into_inner()).push(crate::wordtable::note(&f.file_name().unwrap_or_default().to_string_lossy(), &bad));
+            NOTES.lock().unwrap_or_else(|e| e.into_inner()).push(crate::wordtable::note(&name, &bad));
             f = copy;
         }
     }
@@ -1249,6 +1254,19 @@ pub fn office_with(f: &Path, dir: &Path, fix: bool) -> Result<PathBuf> {
         None if own_word(f) => crate::import::by_itself(f, dir),
         None => libre(f, dir, false),
     }
+}
+/// Word-processor files other than .docx whose tables are worth a look.
+const OTHER_WORD: &[&str] = &["doc", "dot", "rtf", "odt", "ott", "fodt", "wps", "wpd"];
+/// Saves a file as another kind (such as "docx") with LibreOffice, into `dir`.
+fn libre_as(f: &Path, dir: &Path, to: &str) -> Result<PathBuf> {
+    let exe = libreoffice().ok_or_else(|| anyhow!("LibreOffice is not installed."))?;
+    std::fs::create_dir_all(dir)?;
+    let prof = dir.join("profile").to_string_lossy().replace('\\', "/");
+    let slash = if prof.starts_with('/') { "" } else { "/" };
+    quiet(Command::new(exe).arg(format!("-env:UserInstallation=file://{slash}{}", prof.replace(' ', "%20"))).args(["--headless", "--norestore", "--convert-to", to, "--outdir"]).arg(dir).arg(std::path::absolute(f)?)).output()?;
+    let made = dir.join(format!("{}.{to}", f.file_stem().unwrap_or_default().to_string_lossy()));
+    if !made.exists() { bail!("LibreOffice could not read {}.", f.display()) }
+    Ok(made)
 }
 /// `web`: a page of HTML, laid out like a document
 pub fn libre(f: &Path, dir: &Path, web: bool) -> Result<PathBuf> {
