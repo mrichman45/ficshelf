@@ -1803,10 +1803,10 @@ fn word_table_columns_too_narrow_for_their_words_are_widened() {
     assert_eq!(z.len(), 3);
     let mut doc = String::new();
     std::io::Read::read_to_string(&mut z.by_name("word/document.xml").unwrap(), &mut doc).unwrap();
-    assert!(squeezed_xml(&doc, None).is_empty() && !doc.contains("firstLine") && doc.contains(r#"<w:jc w:val="center"/>"#), "{doc}");
+    assert!(squeezed_xml(&doc, None).is_empty() && !doc.contains(r#"w:firstLine="210""#) && doc.contains(r#"<w:jc w:val="center"/>"#), "{doc}");
     let widths: i64 = doc.match_indices("gridCol w:w=\"").map(|(i, m)| doc[i + m.len()..].split('"').next().unwrap().parse::<i64>().unwrap()).sum();
     assert!(widths <= 9360, "fits between the margins: {widths}");
-    assert_eq!(note("Cover.docx", &[Squeeze { column: "Status".into(), word: "Submitted".into() }]), "Widened the Status column in Cover.docx, where \u{201c}Submitted\u{201d} was splitting across two lines. Your Word file wasn\u{2019}t changed.");
+    assert_eq!(note("Cover.docx", &[Squeeze { column: "Status".into(), word: "Submitted".into() }]), "Widened the Status column in Cover.docx, where \u{201c}Submitted\u{201d} was splitting across two lines. Your file wasn\u{2019}t changed.");
 
     // Files to PDF converts the fixed copy and says so, and leaves the person's file alone; "Leave as They Are" keeps it as it was.
     let t = crate::tools::Scratch::new().unwrap();
@@ -1817,4 +1817,34 @@ fn word_table_columns_too_narrow_for_their_words_are_widened() {
     assert_eq!(std::fs::read(&f).unwrap(), raw);
     let (_, notes) = tool("office2pdf", &[f.clone()], &[("tables", "keep")]);
     assert!(!notes.iter().any(|n| n.starts_with("Widened")), "{notes:?}");
+}
+
+/// A made-up report with too-narrow columns in the body (centered by a style's indents, Arial, bold capitals),
+/// a table inside a table, a merged cell, a landscape section, a header and a footer.
+#[test]
+fn word_tables_are_fixed_everywhere_in_a_file() {
+    use std::io::Read;
+    let raw = std::fs::read(fx("narrow-tables.docx")).unwrap();
+    let (fixed, bad) = crate::wordtable::fix_docx(&raw).expect("needs fixing");
+    let words: Vec<&str> = bad.iter().map(|s| s.word.as_str()).collect();
+    for w in ["Submitted", "Approved", "Status", "Acknowledged", "Reimbursement", "Outstanding", "Confidential", "Prepared"] { assert!(words.contains(&w), "{w} in {words:?}") }
+    assert!(!words.contains(&"Alpha") && !words.contains(&"1,000.00"), "{words:?}");
+    assert!(crate::wordtable::fix_docx(&fixed).is_none(), "fixed once is enough");
+    let mut z = zip::ZipArchive::new(std::io::Cursor::new(&fixed)).unwrap();
+    assert_eq!(z.len(), zip::ZipArchive::new(std::io::Cursor::new(&raw)).unwrap().len());
+    let mut part = |n: &str| { let mut s = String::new(); z.by_name(n).unwrap().read_to_string(&mut s).unwrap(); s };
+    let doc = part("word/document.xml");
+    for n in ["word/document.xml", "word/header1.xml", "word/footer1.xml"] { roxmltree::Document::parse(&part(n)).unwrap(); }
+    // Each table it changed fits its page or the cell it sits in.
+    let d = roxmltree::Document::parse(&doc).unwrap();
+    let w = |n: roxmltree::Node| n.attribute(("http://schemas.openxmlformats.org/wordprocessingml/2006/main", "w")).unwrap().parse::<i64>().unwrap();
+    let sums: Vec<i64> = d.descendants().filter(|n| n.tag_name().name() == "tblGrid").map(|g| g.children().filter(|c| c.is_element()).map(w).sum()).collect();
+    assert_eq!(sums, [8640, 9000, 3784, 7767, 12014], "{sums:?}");
+    // Real centering, with each setting where Word expects it.
+    for p in d.descendants().filter(|n| n.tag_name().name() == "pPr") {
+        let names: Vec<&str> = p.children().filter(|c| c.is_element()).map(|c| c.tag_name().name()).collect();
+        if let (Some(i), Some(j)) = (names.iter().position(|x| *x == "ind"), names.iter().position(|x| *x == "jc")) { assert!(i < j, "{names:?}") }
+    }
+    assert!(doc.contains(r#"<w:ind w:left="0" w:right="0" w:firstLine="0"/><w:jc w:val="center"/>"#));
+    assert!(crate::wordtable::note("Report.docx", &bad).starts_with("Widened "));
 }

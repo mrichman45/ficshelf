@@ -2,6 +2,14 @@
 
 Each release's section here is shown at the top of its page on GitHub.
 
+## 3.0.4
+
+- **Narrow table columns are fixed in every document, everywhere in it.** 3.0.3 looked at tables in the body of .docx files. Now Pagewright also checks tables in headers, footers, footnotes, endnotes and text boxes, tables inside other tables, and merged cells, in any document it turns into a PDF.
+- **Measured with the real fonts.** Words are measured with the font they're set in (or one drawn to the same widths, such as Liberation Serif for Times New Roman and Carlito for Calibri), at their size, in bold, italic or capitals. That includes fonts set by the document's theme and styles. A word that just fits, as in Word, is left alone.
+- **Each page's own width:** landscape pages and pages in columns get tables sized to them. A table inside a cell stays inside that cell.
+- **Centering done with indents set in a style** is fixed too, not only indents typed on the paragraph itself.
+- **Older files:** .doc, .rtf, .odt and other word-processor files get the same check when LibreOffice is installed.
+
 ## 3.0.3
 
 - **Word tables with columns too narrow for their words now convert cleanly.** Word files that started out as PDFs often fake centering with indents, so a narrow column, such as a Status column, splits "Submitted" into "Sub" and "mitted" on every row. When Pagewright turns a Word file into a PDF (**Files to PDF**, opening or inserting it in the editor, or an attachment in an email), it now widens those columns, centers the cells properly and keeps the table inside the page margins. It says which column it widened. Your Word file isn't changed. To keep the original layout, set **Narrow Table Columns** to **Leave as They Are** in Files to PDF.
