@@ -1775,3 +1775,46 @@ fn footer_ranges_follow_pages_when_a_cover_goes_on() {
     assert!(d.text(0).unwrap().contains("B - 3") && d.text(1).unwrap().contains("Made-up cover"), "{:?} {:?}", d.text(0), d.text(1));
     assert!(d.margins().unwrap().iter().all(|f| !f.code.contains(" - ")), "{:?}", d.margins().unwrap().iter().map(|f| &f.code).collect::<Vec<_>>());
 }
+
+/// A made-up Word file whose Status cells "center" with indents, the way files converted from PDF do.
+fn squeezed_word() -> Vec<u8> {
+    use std::io::Write;
+    let cell = |w: u32, ind: &str, t: &str| format!(r#"<w:tc><w:tcPr><w:tcW w:w="{w}" w:type="dxa"/></w:tcPr><w:p><w:pPr>{ind}</w:pPr><w:r><w:rPr><w:sz w:val="22"/></w:rPr><w:t>{t}</w:t></w:r></w:p></w:tc>"#);
+    let row = |a: &str, s: &str| format!(r#"<w:tr><w:tblPrEx><w:tblCellMar><w:left w:w="0" w:type="dxa"/><w:right w:w="0" w:type="dxa"/></w:tblCellMar></w:tblPrEx>{}{}</w:tr>"#, cell(8000, "", a), cell(999, r#"<w:ind w:left="172" w:right="259" w:firstLine="210"/>"#, s));
+    let doc = format!(r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/></w:tblPr><w:tblGrid><w:gridCol w:w="8000"/><w:gridCol w:w="999"/></w:tblGrid>{}{}</w:tbl><w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:left="1440" w:right="1440"/></w:sectPr></w:body></w:document>"#, row("Document", "Status"), row("Letter", "Submitted"));
+    let mut z = zip::ZipWriter::new(std::io::Cursor::new(vec![]));
+    let types = r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#;
+    let rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+    for (n, t) in [("[Content_Types].xml", types), ("_rels/.rels", rels), ("word/document.xml", doc.as_str())] {
+        z.start_file(n, zip::write::SimpleFileOptions::default()).unwrap();
+        z.write_all(t.as_bytes()).unwrap();
+    }
+    z.finish().unwrap().into_inner()
+}
+
+#[test]
+fn word_table_columns_too_narrow_for_their_words_are_widened() {
+    use crate::wordtable::{fix_docx, note, squeezed_xml, Squeeze};
+    let raw = squeezed_word();
+    let (fixed, bad) = fix_docx(&raw).expect("needs fixing");
+    assert!(bad.contains(&Squeeze { column: "Status".into(), word: "Submitted".into() }), "{bad:?}");
+    assert!(fix_docx(&fixed).is_none(), "fixed once is enough");
+    let mut z = zip::ZipArchive::new(std::io::Cursor::new(&fixed)).unwrap();
+    assert_eq!(z.len(), 3);
+    let mut doc = String::new();
+    std::io::Read::read_to_string(&mut z.by_name("word/document.xml").unwrap(), &mut doc).unwrap();
+    assert!(squeezed_xml(&doc, None).is_empty() && !doc.contains("firstLine") && doc.contains(r#"<w:jc w:val="center"/>"#), "{doc}");
+    let widths: i64 = doc.match_indices("gridCol w:w=\"").map(|(i, m)| doc[i + m.len()..].split('"').next().unwrap().parse::<i64>().unwrap()).sum();
+    assert!(widths <= 9360, "fits between the margins: {widths}");
+    assert_eq!(note("Cover.docx", &[Squeeze { column: "Status".into(), word: "Submitted".into() }]), "Widened the Status column in Cover.docx, where \u{201c}Submitted\u{201d} was splitting across two lines. Your Word file wasn\u{2019}t changed.");
+
+    // Files to PDF converts the fixed copy and says so, and leaves the person's file alone; "Leave as They Are" keeps it as it was.
+    let t = crate::tools::Scratch::new().unwrap();
+    let f = t.0.join("Cover.docx");
+    std::fs::write(&f, &raw).unwrap();
+    let (_, notes) = tool("office2pdf", &[f.clone()], &[]);
+    assert!(notes.iter().any(|n| n.starts_with("Widened the Status column")), "{notes:?}");
+    assert_eq!(std::fs::read(&f).unwrap(), raw);
+    let (_, notes) = tool("office2pdf", &[f.clone()], &[("tables", "keep")]);
+    assert!(!notes.iter().any(|n| n.starts_with("Widened")), "{notes:?}");
+}

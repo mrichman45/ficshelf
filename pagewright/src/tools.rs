@@ -101,7 +101,7 @@ pub const TOOLS: &[Tool] = &[
     Tool { id: "img2pdf", name: "Images to PDF", about: "JPG, PNG, HEIC, PSD", group: 2, takes: Takes::Images, opts: &[
         Opt::Choice("size", "Page Size", &[("fit", "Same as Picture"), ("letter", "Letter"), ("a4", "A4")]),
         Opt::Num("margin", "Margin (Points)", 0., 0., 144.)] },
-    Tool { id: "office2pdf", name: "Files to PDF", about: "Office, email, e-books", group: 2, takes: Takes::Office, opts: &[] },
+    Tool { id: "office2pdf", name: "Files to PDF", about: "Office, email, e-books", group: 2, takes: Takes::Office, opts: &[Opt::Choice("tables", "Narrow Table Columns", &[("fix", "Widen to Fit Their Words"), ("keep", "Leave as They Are")])] },
     Tool { id: "scan", name: "Scan to PDF", about: "Straight from a scanner", group: 2, takes: Takes::Nothing, opts: if cfg!(windows) { &[
         Opt::Text("title", "File Name", "Scan", "")] } else { &[
         Opt::Text("title", "File Name", "Scan", ""),
@@ -421,6 +421,7 @@ fn insert(files: &[PathBuf], at: usize, out: &Path, emit: &mut dyn FnMut(Event))
     emit(Event::Output(p));
     emit(Event::Note(n.to_string()));
     if new.iter().any(|f| own_word(f)) { emit(Event::Note(OWN_WORD.into())); }
+    for n in take_notes() { emit(Event::Note(n)); }
     Ok(())
 }
 
@@ -568,10 +569,11 @@ pub fn run(id: &str, inputs: &[PathBuf], out: Option<&Path>, o: &BTreeMap<String
             for (k, f) in inputs.iter().enumerate() {
                 emit(Event::Progress(k as f64 / count, format!("Converting {}", stem(f))));
                 let t = Scratch::new()?;
-                let made = office(f, &t.0)?;
+                let made = office_with(f, &t.0, o.get("tables").is_none_or(|v| v != "keep"))?;
                 let p = fresh(&dir_for(f), &stem(f), "pdf");
                 write_atomic(&p, &std::fs::read(made)?)?;
                 emit(Event::Output(p));
+                for n in take_notes() { emit(Event::Note(n)); }
             }
             return Ok(());
         }
@@ -1220,7 +1222,28 @@ pub fn own_word(f: &Path) -> bool {
     libreoffice().is_none() && crate::import::own(f)
 }
 pub const OWN_WORD: &str = "Laid out by Pagewright itself, so check that the pages look right.";
+/// What conversions had to fix, for the window to show once the work is done.
+static NOTES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+pub fn take_notes() -> Vec<String> {
+    std::mem::take(&mut *NOTES.lock().unwrap_or_else(|e| e.into_inner()))
+}
 pub fn office(f: &Path, dir: &Path) -> Result<PathBuf> {
+    office_with(f, dir, true)
+}
+/// `fix`: when a table column in a Word file is too narrow for its words, convert a copy with it widened.
+pub fn office_with(f: &Path, dir: &Path, fix: bool) -> Result<PathBuf> {
+    let mut f = f.to_path_buf();
+    if fix && crate::import::is_word(&f) {
+        if let Some((v, bad)) = std::fs::read(&f).ok().and_then(|r| crate::wordtable::fix_docx(&r)) {
+            let d = dir.join("fixed");
+            std::fs::create_dir_all(&d)?;
+            let copy = d.join(f.file_name().unwrap_or_default());
+            std::fs::write(&copy, v)?;
+            NOTES.lock().unwrap_or_else(|e| e.into_inner()).push(crate::wordtable::note(&f.file_name().unwrap_or_default().to_string_lossy(), &bad));
+            f = copy;
+        }
+    }
+    let f = f.as_path();
     match crate::import::special(f, dir)? {
         Some(p) => Ok(p),
         None if own_word(f) => crate::import::by_itself(f, dir),

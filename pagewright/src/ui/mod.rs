@@ -778,6 +778,8 @@ impl App {
                         continue;
                     }
                     if let Some((v, _keep)) = self.check(r) { self.arrived(w.goal, v); }
+                    // Word files opened here may have had a table fixed on the way in.
+                    for n in tools::take_notes() { self.say(n); }
                 }
             }
         }

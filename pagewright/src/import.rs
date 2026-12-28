@@ -191,6 +191,10 @@ const WORD: &[&str] = &["docx", "docm", "dotx", "dotm"];
 const OFFICE: &[&str] = &["xlsx", "xlsm", "xltx", "pptx", "pptm", "ppsx"];
 const SHEETS: &[&str] = &["xls", "xlsb", "ods"];
 const PAGES: &[&str] = &["html", "htm", "txt", "csv", "tsv", "rtf", "epub"];
+/// A Word file Pagewright can look inside
+pub fn is_word(f: &Path) -> bool {
+    WORD.contains(&ext(f).as_str())
+}
 /// Kinds of file that need no other program
 pub fn own(f: &Path) -> bool {
     [WORD, OFFICE, SHEETS, PAGES].iter().any(|l| l.contains(&ext(f).as_str()))
