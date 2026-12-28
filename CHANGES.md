@@ -2,6 +2,10 @@
 
 Each release's section here is shown at the top of its page on GitHub.
 
+## 3.0.3
+
+- **Word tables with columns too narrow for their words now convert cleanly.** Word files that started out as PDFs often fake centering with indents, so a narrow column, such as a Status column, splits "Submitted" into "Sub" and "mitted" on every row. When Pagewright turns a Word file into a PDF (**Files to PDF**, opening or inserting it in the editor, or an attachment in an email), it now widens those columns, centers the cells properly and keeps the table inside the page margins. It says which column it widened. Your Word file isn't changed. To keep the original layout, set **Narrow Table Columns** to **Leave as They Are** in Files to PDF.
+
 ## 3.0.2
 
 - **A pacman package for CachyOS and Arch**: `pagewright-3.0.2-1-x86_64.pkg.tar.zst`. Install it with `sudo pacman -U`, and pacman brings in everything Pagewright needs, above all WebKitGTK, and keeps it. Without WebKitGTK, Pagewright can't start at all, and an orphan clean-up could remove it when FicShelf was installed with `install-local.sh`. **Check for updates** installs new versions of the package the same way.

@@ -36,6 +36,7 @@ mod surgery;
 mod tests;
 mod tools;
 mod update;
+mod wordtable;
 mod ui;
 
 /// A program that carries Pagewright inside its own executable, with a
